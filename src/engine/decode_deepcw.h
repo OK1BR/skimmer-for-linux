@@ -1,13 +1,18 @@
 /* decode_deepcw.h — DeepCW neural CW backend (Conformer + CTC over a
- * 65-bin × 15 ms log-magnitude spectrogram; model by e04, AGPL-3.0-only,
- * https://github.com/e04/deepcw-engine).
+ * log-magnitude spectrogram of 12.5 Hz bins × 15 ms hops; models by e04,
+ * https://github.com/e04/deepcw-engine — the first one, of June 2026,
+ * AGPL-3.0-only; the v2 pair of October 2026, MIT).
  *
  * Implements decode.h on the channelizer's complex baseband: a 20-point
  * Hann DFT per 16 ms gives the model's 12.5 Hz bins straight from the
- * 250 Hz channel (no audio path), the channel's ±5 bins are seated at the
- * tile centre, the rest is zero (offline-verified equal to full audio),
- * each window is peak-normalised (the model is scale-invariant only over a
- * range real IQ falls below). Inference runs on the ENGINE thread, on the
+ * 250 Hz channel (no audio path). What a model wants of its tile comes
+ * from its metadata (SkimDeepcwModel below): a 65-bin model gets the
+ * channel's ±5 bins seated at the tile centre and zeros beside them
+ * (offline-verified equal to full audio), a narrow one its bins around the
+ * window's line; the window is scaled to its peak (the first model: it is
+ * scale-invariant only over a range real IQ falls below) or divided by its
+ * noise level, as the model was trained. Inference runs on the ENGINE
+ * thread, on the
  * channel's own frame clock (replays stay deterministic), only on channels
  * whose window shows a keyed line above the floor, and text is committed
  * as soon as a character sits ≥ tail seconds before the window end; the
@@ -44,6 +49,23 @@ gboolean skim_decode_deepcw_available(GError **error);
  * data dir) — informational, not necessarily existing. Caller frees. */
 char *skim_decode_deepcw_model_path(void);
 
+/* What a model file asks of its caller: deepcw-engine's metadata, read
+ * from "<model>.json" beside the model. */
+typedef struct {
+  guint    bins;        /* spectrogram_frequency_bins: 65, or 3 (the narrow
+                         * model: the line's bin and one either side)     */
+  guint    stride;      /* output_time_stride: hops per row of the output */
+  gboolean noise_norm;  /* normalization "noise_q<NN>_log1p": the window
+                         * divided by its noise level; FALSE = "log1p",
+                         * which this backend scales to the window's peak */
+  double   noise_q;     /* noise_level_quantile                           */
+} SkimDeepcwModel;
+/* The contract of the model at model_path. No metadata file = the first
+ * published model's (65 bins, a row per hop, "log1p"). FALSE + error when
+ * the metadata describes a model this backend cannot feed or read. */
+gboolean skim_decode_deepcw_model_contract(const char *model_path,
+                                           SkimDeepcwModel *m, GError **error);
+
 /* "1.30.0 via libonnxruntime.so.1, CUDA:0" once loaded, NULL before. */
 const char *skim_decode_deepcw_runtime_info(void);
 
@@ -69,6 +91,9 @@ typedef struct {
   gboolean inflight;         /* async: a window is at the workers         */
   guint    draft_len;        /* chars of tail-guard draft from the last tick */
   gboolean pane_open;        /* an over region is open in the pane        */
+  guint    line_bin;         /* strongest of the 11 channel bins (5 = the
+                              * channel centre) in the last window read   */
+  SkimDeepcwModel model;     /* the contract the channel was built on     */
 } SkimDeepcwDebug;
 void skim_decode_deepcw_debug(gpointer state, SkimDeepcwDebug *dbg);
 
@@ -100,6 +125,15 @@ guint skim_deepcw_commit_ex(const float *logp, guint T, guint64 w0,
                             gboolean *last_space, guint64 *space_t,
                             GString *out, double *conf,
                             GString *draft, guint draft_min, double draft_p);
+
+/* The same rule on the output of a model that emits one row per `stride`
+ * hops (logp[T][42] covers T·stride hops): every frame argument and every
+ * frame written back still counts hops. stride 1 is skim_deepcw_commit_ex. */
+guint skim_deepcw_commit_rows(const float *logp, guint T, guint stride, guint64 w0,
+                              guint64 *cursor, guint tail, guint margin,
+                              gboolean *last_space, guint64 *space_t,
+                              GString *out, double *conf,
+                              GString *draft, guint draft_min, double draft_p);
 
 G_END_DECLS
 

@@ -11,6 +11,7 @@
  * Part of skimmer-for-linux. GPL-3.0-or-later.
  */
 #include <glib.h>
+#include <glib/gstdio.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -378,6 +379,113 @@ int main(void) {
   }
 
   /* ---- (B) tile builder / vtable ---------------------------------------- */
+  /* ---- (A4) a model that emits one row per two hops (gh#42) ------------ */
+  printf("[A4] commit rule on rows of two hops\n");
+  {
+    /* [A]'s first window on rows of 2 hops: a spike on row r stands at hop 2r */
+    guint T = 200; float *m = logp_new(T);
+    spikes_text(m, 5, 5, "CQ");          /* rows 5, 10 = hops 10, 20        */
+    spike(m, 50, SPACE, 0.95f);          /* hop 100                         */
+    spikes_text(m, 75, 5, "TEST");       /* hops 150..180                   */
+    spike(m, 100, SPACE, 0.95f);         /* hop 200                         */
+    spikes_text(m, 170, 5, "DE");        /* hops 340, 350: inside the tail  */
+    GString *out = g_string_new(NULL); guint64 cur = 0, spt = 0; gboolean lsp = TRUE; double conf = 0;
+    guint n = skim_deepcw_commit_rows(m, T, 2, 0, &cur, 70, 4, &lsp, &spt, out, &conf, NULL, 0, 0.0);
+    check("rows of two hops: the tail guard and the cursor count hops (cursor 200)",
+          n == 8 && strcmp(out->str, "CQ TEST ") == 0 && cur == 200 && spt == 200);
+    g_free(m);
+    /* the same window re-read with every spike one ROW later (+2 hops) */
+    m = logp_new(T);
+    spikes_text(m, 6, 5, "CQ"); spike(m, 51, SPACE, 0.95f);
+    spikes_text(m, 76, 5, "TEST"); spike(m, 101, SPACE, 0.95f);
+    spikes_text(m, 171, 5, "DE");
+    n = skim_deepcw_commit_rows(m, T, 2, 0, &cur, 70, 4, &lsp, &spt, out, &conf, NULL, 0, 0.0);
+    check("a re-read one row later re-emits nothing", n == 0 && strcmp(out->str, "CQ TEST ") == 0 && cur == 200);
+    g_free(m);
+    /* the window slid by 100 hops: DE clear of the tail, OK1BR new */
+    m = logp_new(T);
+    spikes_text(m, (340 - 100) / 2, 5, "DE"); spike(m, (360 - 100) / 2, SPACE, 0.9f);
+    spikes_text(m, (380 - 100) / 2, 5, "OK1BR");      /* hops 380..420     */
+    n = skim_deepcw_commit_rows(m, T, 2, 100, &cur, 70, 4, &lsp, &spt, out, &conf, NULL, 0, 0.0);
+    check("the next window commits beyond the cursor, frames back in hops (cursor 420)",
+          n == 8 && strcmp(out->str, "CQ TEST DE OK1BR") == 0 && cur == 420);
+    g_free(m);
+    /* the draft's distance bar counts hops too: a spike 30 hops (15 rows)
+     * before the end shows with a bar of 24 hops, not with one of 40 */
+    m = logp_new(T); cur = 0; spt = 0; lsp = TRUE; g_string_truncate(out, 0);
+    spikes_text(m, 185, 5, "K");                      /* hop 370 of 400    */
+    GString *dr = g_string_new(NULL);
+    skim_deepcw_commit_rows(m, T, 2, 0, &cur, 70, 4, &lsp, &spt, out, &conf, dr, 24, 0.9);
+    const gboolean shown = strcmp(dr->str, "K") == 0;
+    g_string_truncate(dr, 0);
+    skim_deepcw_commit_rows(m, T, 2, 0, &cur, 70, 4, &lsp, &spt, out, &conf, dr, 40, 0.9);
+    check("the draft's distance bar counts hops", shown && dr->len == 0 && out->len == 0);
+    g_free(m); g_string_free(dr, TRUE); g_string_free(out, TRUE);
+  }
+
+  /* ---- (A5) the model's metadata (gh#42) -------------------------------- */
+  printf("[A5] model metadata → what the tile and the commit rule are built on\n");
+  {
+    GError *me = NULL;
+    char *dir = g_dir_make_tmp("skimmer-deepcw-meta-XXXXXX", &me);
+    check("temp dir for metadata files", dir != NULL);
+    g_clear_error(&me);
+    static const char *HEAD = "{ \"chars\": [\",\", \" \"], \"blank_index\": 41, \"sample_rate\": 3200, "
+                              "\"fft_length\": 256, \"hop_length\": 48, \"num_classes\": 42, ";
+    const struct { const char *name, *tail; gboolean ok; guint bins, stride; gboolean noise; } M[] = {
+      { "first",  "\"spectrogram_frequency_bins\": 65, \"normalization\": \"log1p\" }", TRUE, 65, 1, FALSE },
+      { "v2",     "\"output_time_stride\": 2, \"spectrogram_frequency_bins\": 65, "
+                  "\"normalization\": \"noise_q90_log1p\", \"noise_level_quantile\": 0.9 }", TRUE, 65, 2, TRUE },
+      { "narrow", "\"output_time_stride\": 2, \"spectrogram_frequency_bins\": 3, "
+                  "\"normalization\": \"noise_q90_log1p\", \"noise_level_quantile\": 0.9 }", TRUE, 3, 2, TRUE },
+      { "cmvn",   "\"spectrogram_frequency_bins\": 65, \"normalization\": \"cmvn\" }", FALSE, 0, 0, FALSE },
+      { "even",   "\"spectrogram_frequency_bins\": 4, \"normalization\": \"log1p\" }", FALSE, 0, 0, FALSE },
+      { "wide",   "\"spectrogram_frequency_bins\": 129, \"normalization\": \"log1p\" }", FALSE, 0, 0, FALSE },
+    };
+    for (guint i = 0; dir && i < G_N_ELEMENTS(M); i++) {
+      char *model = g_strdup_printf("%s/%s.onnx", dir, M[i].name);
+      char *json = g_strconcat(model, ".json", NULL);
+      char *body = g_strconcat(HEAD, M[i].tail, NULL);
+      g_file_set_contents(json, body, -1, NULL);
+      SkimDeepcwModel mc; GError *ce = NULL;
+      const gboolean ok = skim_decode_deepcw_model_contract(model, &mc, &ce);
+      char what[160];
+      if (M[i].ok) {
+        g_snprintf(what, sizeof(what), "%s: %u bins, a row per %u hop(s), %s", M[i].name,
+                   M[i].bins, M[i].stride, M[i].noise ? "noise-normalised" : "peak-normalised");
+        check(what, ok && mc.bins == M[i].bins && mc.stride == M[i].stride &&
+                    mc.noise_norm == M[i].noise && fabs(mc.noise_q - 0.9) < 1e-9);
+      } else {
+        g_snprintf(what, sizeof(what), "%s: refused with a reason (%s)", M[i].name,
+                   ce ? ce->message : "none");
+        check(what, !ok && ce != NULL);
+      }
+      g_clear_error(&ce);
+      remove(json);
+      g_free(body); g_free(json); g_free(model);
+    }
+    if (dir) {
+      /* a web-app style model (9600 Hz / 768 / 192: 12.5 Hz bins, 20 ms hops) */
+      char *model = g_strdup_printf("%s/web.onnx", dir);
+      char *json = g_strconcat(model, ".json", NULL);
+      g_file_set_contents(json, "{ \"blank_index\": 41, \"num_classes\": 42, \"sample_rate\": 9600, "
+                                "\"fft_length\": 768, \"hop_length\": 192, "
+                                "\"spectrogram_frequency_bins\": 65, \"normalization\": \"log1p\" }", -1, NULL);
+      SkimDeepcwModel mc; GError *ce = NULL;
+      check("a model on 20 ms hops is refused (the frames here are the 15 ms model's)",
+            !skim_decode_deepcw_model_contract(model, &mc, &ce) && ce != NULL);
+      g_clear_error(&ce);
+      remove(json);
+      /* no metadata beside the model: the first model's contract */
+      check("no metadata file → the first model's contract (65 bins, a row per hop, peak)",
+            skim_decode_deepcw_model_contract(model, &mc, NULL) && mc.bins == 65 &&
+            mc.stride == 1 && !mc.noise_norm);
+      g_free(json); g_free(model);
+      g_rmdir(dir);
+    }
+    g_free(dir);
+  }
+
   printf("[B] tile builder + gate (no model needed)\n");
   const SkimDecodeBackend *be = skim_decode_deepcw();
   {
@@ -401,6 +509,15 @@ int main(void) {
            op, om, be->level(sp), be->level(s2));
     check("+30 Hz tone → offset +30 ± 4 Hz (sign = v2's, above centre positive)", fabs(op - 30.0) < 4.0);
     check("−30 Hz tone → offset −30 ± 4 Hz", fabs(om + 30.0) < 4.0);
+    {
+      /* the window's line bin — where a narrow model's tile is centred:
+       * bin 5 is the channel centre, 12.5 Hz a bin */
+      SkimDeepcwDebug dp, dm;
+      skim_decode_deepcw_debug(sp, &dp); skim_decode_deepcw_debug(sm, &dm);
+      printf("      line bins: +30 → %u, −30 → %u\n", dp.line_bin, dm.line_bin);
+      check("the window's line bin follows the tone (+30 Hz → 7, −30 Hz → 3)",
+            dp.line_bin == 7 && dm.line_bin == 3);
+    }
     const double lr = be->level(s2) / MAX(be->level(sp), 1e-9);
     check("level scales with amplitude (×2 → 1.7..2.3)", lr > 1.7 && lr < 2.3);
     skim_decode_deepcw_debug(sp, &dbg);
@@ -438,6 +555,21 @@ int main(void) {
     return fails ? 1 : 77;
   }
   printf("  runtime %s\n", skim_decode_deepcw_runtime_info());
+  {
+    /* channels are built on the contract of the model that is loaded */
+    char *mp = skim_decode_deepcw_model_path();
+    SkimDeepcwModel mc; SkimDeepcwDebug dbg;
+    const gboolean okc = skim_decode_deepcw_model_contract(mp, &mc, NULL);
+    gpointer stc = be->channel_new(RATE);
+    skim_decode_deepcw_debug(stc, &dbg);
+    printf("  model %s: %u bins, a row per %u hop(s), %s\n", mp, dbg.model.bins,
+           dbg.model.stride, dbg.model.noise_norm ? "noise-normalised" : "peak-normalised");
+    check("a channel carries the loaded model's contract",
+          okc && dbg.model.bins == mc.bins && dbg.model.stride == mc.stride &&
+          dbg.model.noise_norm == mc.noise_norm);
+    be->channel_free(stc);
+    g_free(mp);
+  }
   const gboolean sync_env = g_getenv("SKIM_DEEPCW_SYNC") != NULL;
   {
     /* Device selection: ask for CUDA. With the CPU-only runtime (or no

@@ -5,8 +5,10 @@
  * 80 ms / 15 ms; the 6.7 % time stretch sits well inside its speed range,
  * offline-verified 15–35 WPM) → the ±5 bins (±62.5 Hz, the channel) kept
  * per frame in a ring → on the channel's tick: gate (keyed line over the
- * floor) → 65-bin tile, channel bins at 27..37, peak-normalised, log1p →
- * one model run → greedy CTC → commit rule → text out through process().
+ * floor) → the tile the loaded model asks for (dcw_tile: 65 bins with the
+ * channel's at 27..37, or the narrow model's 3 around the line; scaled to
+ * the window's peak or to its noise level; log1p) → one model run →
+ * greedy CTC → commit rule → text out through process().
  *
  * Part of skimmer-for-linux. GPL-3.0-or-later.
  */
@@ -19,10 +21,10 @@
 
 #include "ort_shim.h"
 
-/* Model contract (deepcw-engine model.onnx.json): 65 bins × 12.5 Hz,
- * classes 0..41, blank 41, space 40. */
-#define DCW_BINS      65
-#define DCW_CENTRE    32
+/* Model contract (deepcw-engine <model>.json, read beside the model file —
+ * DcwModel below): up to 65 bins × 12.5 Hz, classes 0..41, blank 41,
+ * space 40. */
+#define DCW_BINS      65              /* the widest tile a model may ask   */
 #define DCW_KEEP      11              /* channel bins −5..+5              */
 #define DCW_HALF      5
 #define DCW_CLASSES   42
@@ -130,7 +132,13 @@ static void tune_init(void) {
 /* The session is refcounted: workers hold a ref for the duration of a
  * model run, so a reset (device change) can drop the global ref at any
  * time and the last user frees it. */
-typedef struct { SkimOrtSession *s; gint refs; } DcwSess;
+/* What the model file asks of its caller (SkimDeepcwModel, decode_deepcw.h)
+ * rides with the session. Without a metadata file the contract is the one
+ * of the first published model. */
+typedef SkimDeepcwModel DcwModel;
+static const DcwModel DCW_MODEL_V1 = { DCW_BINS, 1, FALSE, 0.9 };
+
+typedef struct { SkimOrtSession *s; gint refs; DcwModel m; } DcwSess;
 
 static GMutex          g_lock;
 static SkimOrt        *g_ort;
@@ -180,6 +188,74 @@ char *skim_decode_deepcw_model_path(void) {
                           "models", "deepcw", "model.onnx", NULL);
 }
 
+/* One number / one string of the flat metadata object (no JSON parser in
+ * the GLib-only engine; the keys are unique in the file). */
+static gboolean meta_num(const char *json, const char *key, double *v) {
+  char *pat = g_strdup_printf("\"%s\"", key);
+  const char *p = strstr(json, pat);
+  g_free(pat);
+  if (!p) return FALSE;
+  p = strchr(p + strlen(key) + 2, ':');
+  if (!p) return FALSE;
+  char *end = NULL;
+  const double x = g_ascii_strtod(p + 1, &end);
+  if (end == p + 1) return FALSE;
+  *v = x;
+  return TRUE;
+}
+
+static char *meta_str(const char *json, const char *key) {
+  char *pat = g_strdup_printf("\"%s\"", key);
+  const char *p = strstr(json, pat);
+  g_free(pat);
+  if (!p) return NULL;
+  p = strchr(p + strlen(key) + 2, ':');
+  const char *a = p ? strchr(p, '"') : NULL;
+  const char *b = a ? strchr(a + 1, '"') : NULL;
+  return b ? g_strndup(a + 1, (gsize)(b - a - 1)) : NULL;
+}
+
+gboolean skim_decode_deepcw_model_contract(const char *model, SkimDeepcwModel *m,
+                                           GError **error) {
+  *m = DCW_MODEL_V1;
+  char *path = g_strconcat(model, ".json", NULL);
+  char *json = NULL;
+  const gboolean have = g_file_get_contents(path, &json, NULL, NULL);
+  g_free(path);
+  if (!have) return TRUE;
+  gboolean ok = TRUE;
+  double v;
+  if (meta_num(json, "spectrogram_frequency_bins", &v)) { m->bins = (guint)v; }
+  if (meta_num(json, "output_time_stride", &v)) { m->stride = (guint)v; }
+  if (meta_num(json, "noise_level_quantile", &v)) { m->noise_q = v; }
+  char *norm = meta_str(json, "normalization");
+  if (norm && g_str_has_prefix(norm, "noise_q") && g_str_has_suffix(norm, "_log1p")) {
+    m->noise_norm = TRUE;
+  } else if (norm && strcmp(norm, "log1p") != 0) {
+    g_set_error(error, SKIM_ORT_ERROR, 11, "model normalization '%s' is not known", norm);
+    ok = FALSE;
+  }
+  g_free(norm);
+  double classes = DCW_CLASSES, blank = DCW_BLANK, sr = 3200, fft = 256, hop = 48;
+  meta_num(json, "num_classes", &classes);
+  meta_num(json, "blank_index", &blank);
+  meta_num(json, "sample_rate", &sr);
+  meta_num(json, "fft_length", &fft);
+  meta_num(json, "hop_length", &hop);
+  if (ok && ((int)classes != DCW_CLASSES || (int)blank != DCW_BLANK ||
+             fabs(sr / fft - DCW_BIN_HZ) > 1e-9 || fabs(hop / sr - 0.015) > 1e-9 ||
+             m->bins < 1 || m->bins > DCW_BINS || m->bins % 2 == 0 ||
+             m->stride < 1 || m->stride > 8 || m->noise_q <= 0.0 || m->noise_q >= 1.0)) {
+    g_set_error(error, SKIM_ORT_ERROR, 11,
+                "model metadata is outside what this backend feeds "
+                "(%u bins, stride %u, %d classes, blank %d, %.2f Hz bins, %.1f ms hop)",
+                m->bins, m->stride, (int)classes, (int)blank, sr / fft, 1e3 * hop / sr);
+    ok = FALSE;
+  }
+  g_free(json);
+  return ok;
+}
+
 static gboolean ensure_session(GError **error) {
   tune_init();
   g_mutex_lock(&g_lock);
@@ -190,8 +266,10 @@ static gboolean ensure_session(GError **error) {
       g_set_error(&g_load_err, SKIM_ORT_ERROR, 10,
                   "model file not found: %s", model);
     } else {
-      if (!g_ort) { g_ort = skim_ort_open(NULL, &g_load_err); }
-      if (g_ort) {
+      DcwModel mc;
+      const gboolean contract = skim_decode_deepcw_model_contract(model, &mc, &g_load_err);
+      if (contract && !g_ort) { g_ort = skim_ort_open(NULL, &g_load_err); }
+      if (contract && g_ort) {
         const char *envdev = g_getenv("SKIM_DEEPCW_DEVICE");
         const char *dev = g_device ? g_device
                         : (envdev && envdev[0] ? envdev : "cpu");
@@ -201,11 +279,14 @@ static gboolean ensure_session(GError **error) {
           g_cur = g_new0(DcwSess, 1);
           g_cur->s = ss;
           g_cur->refs = 1;
+          g_cur->m = mc;
           g_rt_info = g_strdup_printf("%s via %s, %s", skim_ort_version(g_ort),
                                       skim_ort_library(g_ort),
                                       skim_ort_session_device(ss));
-          g_message("deepcw: ONNX Runtime %s, model %s, in '%s' out '%s', "
-                    "%d threads, batch %d", g_rt_info, model,
+          g_message("deepcw: ONNX Runtime %s, model %s (%u bins, a frame per "
+                    "%u hop%s, %s), in '%s' out '%s', %d threads, batch %d",
+                    g_rt_info, model, mc.bins, mc.stride, mc.stride > 1 ? "s" : "",
+                    mc.noise_norm ? "noise-normalised" : "peak-normalised",
                     skim_ort_session_input_name(ss),
                     skim_ort_session_output_name(ss), g_tune.threads,
                     g_tune.batch);
@@ -230,8 +311,10 @@ const char *skim_decode_deepcw_runtime_info(void) { return g_rt_info; }
 typedef struct { guint8 cls; guint64 t; float p; } Spike;
 
 /* Greedy CTC collapse of logp[T][42]: one Spike per emitted character at
- * the frame where its run starts, p = posterior there. */
-static GArray *ctc_collapse(const float *logp, guint T, guint64 w0) {
+ * the frame where its run starts, p = posterior there. A model that emits
+ * one row per `stride` hops has its rows mapped back onto the hop frames
+ * everything else counts in. */
+static GArray *ctc_collapse(const float *logp, guint T, guint stride, guint64 w0) {
   GArray *a = g_array_new(FALSE, FALSE, sizeof(Spike));
   int prev = -1;
   for (guint t = 0; t < T; t++) {
@@ -240,7 +323,7 @@ static GArray *ctc_collapse(const float *logp, guint T, guint64 w0) {
     for (int c = 1; c < DCW_CLASSES; c++) { if (row[c] > row[best]) best = c; }
     if (best == DCW_BLANK) { prev = -1; continue; }
     if (best != prev) {
-      Spike s = { (guint8)best, w0 + t, expf(row[best]) };
+      Spike s = { (guint8)best, w0 + (guint64)t * stride, expf(row[best]) };
       if (g_tune.debug > 2 && best == DCW_SPACE) {
         g_printerr("deepcw: space p=%.2f at %" G_GUINT64_FORMAT "\n", s.p, s.t);
       }
@@ -304,9 +387,18 @@ guint skim_deepcw_commit_ex(const float *logp, guint T, guint64 w0,
                             gboolean *last_space, guint64 *space_t,
                             GString *out, double *conf,
                             GString *draft, guint draft_min, double draft_p) {
-  const guint64 w1 = w0 + T;
+  return skim_deepcw_commit_rows(logp, T, 1, w0, cursor, tail, margin, last_space,
+                                 space_t, out, conf, draft, draft_min, draft_p);
+}
+
+guint skim_deepcw_commit_rows(const float *logp, guint T, guint stride, guint64 w0,
+                              guint64 *cursor, guint tail, guint margin,
+                              gboolean *last_space, guint64 *space_t,
+                              GString *out, double *conf,
+                              GString *draft, guint draft_min, double draft_p) {
+  const guint64 w1 = w0 + (guint64)T * stride;
   tune_init();
-  GArray *sp = ctc_collapse(logp, T, w0);
+  GArray *sp = ctc_collapse(logp, T, stride, w0);
   drop_weak_tears(sp, g_tune.space_p);
   guint n = 0;
   double psum = 0.0;
@@ -399,6 +491,8 @@ typedef struct {
   guint   spos, sfill, since;
   float  *ring;                 /* [ring_frames][DCW_KEEP] magnitudes      */
   guint   ring_frames;
+  DcwModel m;                   /* the loaded model's contract             */
+  guint   line_bin;             /* strongest bin of the last window read   */
   guint64 frames_abs;
   guint64 committed;
   guint64 space_t;              /* frame of the last committed word gap    */
@@ -437,7 +531,7 @@ typedef struct {
   gboolean pane_open;           /* an over region is open in the pane      */
   gboolean pane_dirty;          /* out/draft changed since the last compose */
   GArray  *ops;                 /* pending SkimPaneOp (take_pane_op)       */
-  float  *tile;                 /* scratch [ring_frames][DCW_BINS]         */
+  float  *tile;                 /* scratch [ring_frames][m.bins]           */
   /* async: one job in flight per channel; the result waits in the mailbox
    * for the engine thread, which runs the commit rule (deterministic order,
    * no locking around the text path). refs keeps the state alive while a
@@ -464,8 +558,8 @@ typedef struct {
 
 typedef struct {
   DcwState *st;
-  float    *tile;               /* [T][DCW_BINS]                           */
-  guint     T;
+  float    *tile;               /* [T][bins]                               */
+  guint     T, bins, stride;
   guint64   w0;
 } DcwJob;
 
@@ -477,8 +571,8 @@ static gboolean     g_behind_warned;
 static void state_unref(DcwState *st);
 
 /* One window through the model (inline path). */
-static void dcw_infer(const float *tile, guint T, float **logp, guint *To) {
-  const int64_t dims[4] = { 1, 1, (int64_t)T, DCW_BINS };
+static void dcw_infer(const float *tile, guint T, guint bins, float **logp, guint *To) {
+  const int64_t dims[4] = { 1, 1, (int64_t)T, (int64_t)bins };
   int64_t od[8]; int ond = 0;
   GError *err = NULL;
   *logp = NULL; *To = 0;
@@ -493,6 +587,14 @@ static void dcw_infer(const float *tile, guint T, float **logp, guint *To) {
   }
   sess_release(c);
   *To = (ond == 3 && od[2] == DCW_CLASSES) ? (guint)MIN((int64_t)T, od[1]) : 0;
+}
+
+/* The loaded model's contract (the first model's when none is loaded). */
+static DcwModel model_now(void) {
+  g_mutex_lock(&g_lock);
+  const DcwModel m = g_cur ? g_cur->m : DCW_MODEL_V1;
+  g_mutex_unlock(&g_lock);
+  return m;
 }
 
 static void job_deliver(DcwJob *job, float *logp, guint To) {
@@ -521,13 +623,16 @@ static void worker_batch(GPtrArray *jobs) {
     Tmax = MAX(Tmax, j->T);
   }
   const guint N = jobs->len;
-  float *in = g_new0(float, (gsize)N * Tmax * DCW_BINS);
+  /* one session, one model: every job of a batch has the same tile width */
+  const guint bins = ((const DcwJob *)g_ptr_array_index(jobs, 0))->bins;
+  float *in = g_new0(float, (gsize)N * Tmax * bins);
   for (guint i = 0; i < N; i++) {
     const DcwJob *j = g_ptr_array_index(jobs, i);
-    memcpy(in + (gsize)i * Tmax * DCW_BINS, j->tile,
-           (gsize)j->T * DCW_BINS * sizeof(float));
+    if (j->bins != bins) continue;
+    memcpy(in + (gsize)i * Tmax * bins, j->tile,
+           (gsize)j->T * bins * sizeof(float));
   }
-  const int64_t dims[4] = { (int64_t)N, 1, (int64_t)Tmax, DCW_BINS };
+  const int64_t dims[4] = { (int64_t)N, 1, (int64_t)Tmax, (int64_t)bins };
   int64_t od[8]; int ond = 0;
   float *out = NULL;
   GError *err = NULL;
@@ -545,8 +650,9 @@ static void worker_batch(GPtrArray *jobs) {
                             od[2] == DCW_CLASSES;
   for (guint i = 0; i < N; i++) {
     DcwJob *j = g_ptr_array_index(jobs, i);
-    if (!shape_ok || g_atomic_int_get(&j->st->dying)) continue;
-    const guint To = (guint)MIN((int64_t)j->T, od[1]);
+    if (!shape_ok || j->bins != bins || g_atomic_int_get(&j->st->dying)) continue;
+    /* the rows of this job's own frames; the rest read the batch's padding */
+    const guint To = (guint)MIN((int64_t)((j->T + j->stride - 1) / j->stride), od[1]);
     float *logp = g_memdup2(out + (gsize)i * od[1] * DCW_CLASSES,
                             (gsize)To * DCW_CLASSES * sizeof(float));
     job_deliver(j, logp, To);
@@ -635,6 +741,8 @@ static gpointer dcw_channel_new(double rate) {
     }
     g_clear_error(&err);
   }
+  st->m = model_now();
+  st->line_bin = DCW_HALF;
   st->N = N;
   st->hop = MAX((guint)llround(rate * 0.016), 1u);   /* 16 ms: 4 at 250 Hz */
   st->win = g_new(float, N);
@@ -652,7 +760,7 @@ static gpointer dcw_channel_new(double rate) {
   const double fps = rate / st->hop;                 /* 62.5 frames/s     */
   st->ring_frames = MAX((guint)llround(g_tune.win_s * fps), 16u);
   st->ring = g_new0(float, (gsize)st->ring_frames * DCW_KEEP);
-  st->tile = g_new0(float, (gsize)st->ring_frames * DCW_BINS);
+  st->tile = g_new0(float, (gsize)st->ring_frames * st->m.bins);
   /* Tick: 0.5 s on a GPU session, 1.0 s on the CPU (the whole ring is
    * re-read every tick — 20 audio-seconds per channel-second at 0.5 s on
    * a 10 s ring); SKIM_DEEPCW_TICK overrides. */
@@ -772,6 +880,7 @@ static void window_stats(DcwState *st, guint64 w0, guint64 w1) {
   for (guint64 f = w0; f < w1; f++) mx = MAX(mx, ring_row(st, f)[p]);
   const double thr = 0.5 * (mx + floorv);
   st->win_peak = mx;
+  st->line_bin = p;
   guint on = 0, run = 0, runs[64], nr = 0;
   for (guint64 f = w0; f < w1; f++) {
     const gboolean k = ring_row(st, f)[p] > thr;
@@ -880,13 +989,13 @@ static void dcw_apply(DcwState *st, const float *logp, guint To, guint64 w0) {
   const guint64 cursor0 = MAX(st->committed, w0);
   g_string_truncate(st->draft, 0);
   g_dump_hz = st->freq_hz;
-  dump_window(st, 'W', w0, To);
-  const guint n = skim_deepcw_commit_ex(logp, To, w0, &st->committed,
-                                        st->tail_f, st->margin_f,
-                                        &st->last_space, &st->space_t,
-                                        st->out, &conf,
-                                        g_tune.draft ? st->draft : NULL,
-                                        st->draft_min_f, g_tune.draft_p);
+  dump_window(st, 'W', w0, To * st->m.stride);
+  const guint n = skim_deepcw_commit_rows(logp, To, st->m.stride, w0, &st->committed,
+                                          st->tail_f, st->margin_f,
+                                          &st->last_space, &st->space_t,
+                                          st->out, &conf,
+                                          g_tune.draft ? st->draft : NULL,
+                                          st->draft_min_f, g_tune.draft_p);
   st->pane_dirty = TRUE;             /* out and/or the draft moved       */
   if (n) {
     /* Confidence of the pending emission: length-weighted merge. */
@@ -981,7 +1090,7 @@ static gboolean flush_word_complete(DcwState *st, const float *logp, guint To,
                                     guint64 w0) {
   const guint64 live = st->flush_livef;
   const double fps = st->rate / st->hop;
-  GArray *sp = ctc_collapse(logp, To, w0);
+  GArray *sp = ctc_collapse(logp, To, st->m.stride, w0);
   gint last = -1;
   for (guint i = 0; i < sp->len; i++) {
     const Spike *k = &g_array_index(sp, Spike, i);
@@ -1069,14 +1178,15 @@ static void dcw_apply_flush(DcwState *st, const float *logp, guint To, guint64 w
   double conf = 0;
   const gsize before = st->out->len;
   const gboolean ls0 = st->last_space;
-  const guint dead = To > st->flush_live ? To - st->flush_live : 0;   /* the pad */
+  const guint Tf = To * st->m.stride;                                 /* in hops */
+  const guint dead = Tf > st->flush_live ? Tf - st->flush_live : 0;   /* the pad */
   g_dump_hz = st->freq_hz;
-  dump_window(st, 'H', w0, To);
+  dump_window(st, 'H', w0, Tf);
   const gboolean complete = flush_word_complete(st, logp, To, w0);
-  guint n = skim_deepcw_commit_ex(logp, To, w0, &st->committed,
-                                  dead, st->margin_f,
-                                  &st->last_space, &st->space_t,
-                                  st->out, &conf, NULL, 0, 0.0);
+  guint n = skim_deepcw_commit_rows(logp, To, st->m.stride, w0, &st->committed,
+                                    dead, st->margin_f,
+                                    &st->last_space, &st->space_t,
+                                    st->out, &conf, NULL, 0, 0.0);
   guint dropped = 0;
   if (n && !complete) {
     gsize cut = before;
@@ -1106,21 +1216,61 @@ static void dcw_apply_flush(DcwState *st, const float *logp, guint To, guint64 w
   dcw_flush_done(st, complete);
 }
 
-/* Tile of abs frames [w0, w1) + `pad` frames of dead air: channel bins at
- * 27..37, peak-normalised, log1p; rest zero. */
+/* The noise level a noise-normalised model wants its window divided by:
+ * the Rayleigh parameter of the noise magnitudes, taken — upstream's recipe
+ * (deepcw-engine examples, normalize_spectrogram) — from the q-quantile of
+ * every cell of the window, with a floor relative to the peak. The cells
+ * here are the bins the model is fed. (Measured on synthetic stations,
+ * gh#42: the band's noise density in its place reads the wide model the
+ * same and the narrow one worse — three bins on a line hold mostly signal
+ * and the model was trained on what the quantile makes of that.) */
+static float tile_noise_level(DcwState *st, guint64 w0, guint64 w1,
+                              guint src0, guint nk, float peak) {
+  const gsize n = (gsize)(w1 - w0) * nk;
+  float *cells = g_new(float, n);
+  gsize i = 0;
+  for (guint64 f = w0; f < w1; f++) {
+    const float *r = ring_row(st, f);
+    for (guint b = 0; b < nk; b++) cells[i++] = r[src0 + b];
+  }
+  qsort(cells, n, sizeof(float), cmp_float);
+  const float level = cells[(gsize)floor(st->m.noise_q * (double)(n - 1))] /
+                      (float)sqrt(-2.0 * log(1.0 - st->m.noise_q));
+  g_free(cells);
+  return MAX(level, MAX(peak * 1e-3f, 1e-30f));
+}
+
+/* Tile of abs frames [w0, w1) + `pad` frames of dead air, as the loaded
+ * model asks. A model at least as wide as the channel gets the channel's
+ * 11 bins seated at its centre (27..37 of 65) and zeros beside them; a
+ * narrower one gets its bins around the window's line. The scale: the
+ * window's peak (the first model: it is scale-invariant only over a range
+ * real IQ falls below), or the window's noise level. Then log1p. */
 static void dcw_tile(DcwState *st, guint64 w0, guint64 w1, guint pad) {
   const guint T = (guint)(w1 - w0);
+  const guint nb = st->m.bins;
+  guint src0 = 0, nk = DCW_KEEP, dst0 = 0;
+  if (nb >= DCW_KEEP) {
+    dst0 = nb / 2 - DCW_HALF;
+  } else {
+    const guint half = nb / 2;
+    src0 = CLAMP(st->line_bin, half, DCW_KEEP - 1 - half) - half;
+    nk = nb;
+  }
   float mx = 0.0f;
   for (guint64 f = w0; f < w1; f++) {
     const float *r = ring_row(st, f);
-    for (guint b = 0; b < DCW_KEEP; b++) mx = MAX(mx, r[b]);
+    for (guint b = 0; b < nk; b++) mx = MAX(mx, r[src0 + b]);
   }
-  const float g = mx > 0 ? DCW_PEAK_MAG / mx : 1.0f;
-  memset(st->tile, 0, (gsize)(T + pad) * DCW_BINS * sizeof(float));
+  float g = mx > 0 ? DCW_PEAK_MAG / mx : 1.0f;
+  if (st->m.noise_norm && T > 0) {
+    g = 1.0f / tile_noise_level(st, w0, w1, src0, nk, mx);
+  }
+  memset(st->tile, 0, (gsize)(T + pad) * nb * sizeof(float));
   for (guint t = 0; t < T; t++) {
     const float *r = ring_row(st, w0 + t);
-    float *row = st->tile + (gsize)t * DCW_BINS + (DCW_CENTRE - DCW_HALF);
-    for (guint b = 0; b < DCW_KEEP; b++) row[b] = log1pf(r[b] * g);
+    float *row = st->tile + (gsize)t * nb + dst0;
+    for (guint b = 0; b < nk; b++) row[b] = log1pf(r[src0 + b] * g);
   }
 }
 
@@ -1128,7 +1278,7 @@ static void dcw_tile(DcwState *st, guint64 w0, guint64 w1, guint pad) {
 static void dcw_submit(DcwState *st, guint T, guint64 w0, gboolean flush) {
   if (g_tune.sync) {
     float *logp = NULL; guint To = 0;
-    dcw_infer(st->tile, T, &logp, &To);
+    dcw_infer(st->tile, T, st->m.bins, &logp, &To);
     if (To) {
       if (flush) { dcw_apply_flush(st, logp, To, w0); }
       else       { dcw_apply(st, logp, To, w0); }
@@ -1156,8 +1306,10 @@ static void dcw_submit(DcwState *st, guint T, guint64 w0, gboolean flush) {
   DcwJob *job = g_new0(DcwJob, 1);
   job->st = st;
   job->T = T;
+  job->bins = st->m.bins;
+  job->stride = st->m.stride;
   job->w0 = w0;
-  job->tile = g_memdup2(st->tile, (gsize)T * DCW_BINS * sizeof(float));
+  job->tile = g_memdup2(st->tile, (gsize)T * st->m.bins * sizeof(float));
   g_atomic_int_inc(&st->refs);
   st->inflight = TRUE;
   g_async_queue_push(g_jobs, job);
@@ -1167,7 +1319,10 @@ static void dcw_tick(DcwState *st) {
   if (st->inflight) return;          /* async: one window at a time         */
   if (dcw_outside(st)) return;
   const guint64 w1 = st->frames_abs;
-  const guint64 w0 = w1 > st->ring_frames ? w1 - st->ring_frames : 0;
+  guint64 w0 = w1 > st->ring_frames ? w1 - st->ring_frames : 0;
+  /* a model that emits a row per `stride` hops reads every window on the
+   * same grid of rows: a re-read spike then lands where it did last tick */
+  w0 += (st->m.stride - w0 % st->m.stride) % st->m.stride;
   if (w1 <= w0) return;
   const guint T = (guint)(w1 - w0);
   if (T < st->minconf_f) return;
@@ -1462,6 +1617,7 @@ void skim_decode_deepcw_debug(gpointer state, SkimDeepcwDebug *dbg) {
   dbg->committed = st->committed; dbg->ticks = st->ticks; dbg->dead = st->dead;
   dbg->inflight = st->inflight;
   dbg->draft_len = (guint)st->draft->len; dbg->pane_open = st->pane_open;
+  dbg->line_bin = st->line_bin; dbg->model = st->m;
 }
 
 const SkimDecodeBackend *skim_decode_deepcw(void) {
