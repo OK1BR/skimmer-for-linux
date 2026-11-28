@@ -1994,11 +1994,12 @@ static void prefs_open(GtkButton *btn, gpointer user) {
     char *model = skim_decode_deepcw_model_path();
     char *sub;
     if (skim_decode_deepcw_available(&err)) {
-      sub = g_strdup_printf("DeepCW (neural, ONNX Runtime %s) reads whole "
-                            "words a few seconds behind the keying; "
-                            "Classical decodes per element. CW mode only — "
-                            "a change reconnects the engine",
-                            skim_decode_deepcw_runtime_info());
+      sub = g_strdup_printf("DeepCW (neural, ONNX Runtime %s; model %s) "
+                            "reads whole words a few seconds behind the "
+                            "keying; Classical decodes per element. CW mode "
+                            "only — a change reconnects the engine",
+                            skim_decode_deepcw_runtime_info(),
+                            skim_decode_deepcw_model_info());
     } else {
       sub = g_strdup_printf("DeepCW is not available on this machine "
                             "(%s) — Classical is used. It needs the ONNX "
@@ -2316,6 +2317,9 @@ static void act_about(GSimpleAction *action, GVariant *param, gpointer user) {
                skim_pipeline_gap_frames(app->pipeline),
                skim_pipeline_dropped_blocks(app->pipeline));
   }
+  /* Which DeepCW model file the engine resolves, and — once a session
+   * loaded it — what kind it is (gh#42: the file name alone does not say). */
+  char *dcw_model = skim_decode_deepcw_model_path();
   /* Versions and paths, pasteable into a bug report via the Copy button. */
   char *dbg = g_strdup_printf(
       "GTK %u.%u.%u, libadwaita %u.%u.%u\n"
@@ -2323,6 +2327,7 @@ static void act_about(GSimpleAction *action, GVariant *param, gpointer user) {
       "TCI link: %s\n"
       "IQ stream: %s\n"
       "Mode: %s, CW engine: %s\n"
+      "DeepCW model: %s%s%s\n"
       "Telnet feed: %s\n"
       "Settings: %s/skimmer-for-linux/settings.ini\n"
       "MASTER.SCP: %s/skimmer-for-linux/master.scp (%s)\n"
@@ -2340,11 +2345,15 @@ static void act_about(GSimpleAction *action, GVariant *param, gpointer user) {
       app->dec_mode ? "RTTY" : "CW",
       app->pipeline ? skim_pipeline_cw_engine_name(app->pipeline)
                     : (app->cw_engine ? "deepcw (preferred)" : "cw-v2"),
+      dcw_model, skim_decode_deepcw_model_info() ? " — " : "",
+      skim_decode_deepcw_model_info() ? skim_decode_deepcw_model_info()
+                                      : " (not loaded)",
       feed,
       g_get_user_config_dir(), g_get_user_config_dir(), scp_note, scp_upd,
       g_get_user_data_dir());
   adw_about_dialog_set_debug_info(ad, dbg);
   g_free(dbg);
+  g_free(dcw_model);
   const char *vendored[] = { "WDSP — Warren Pratt NR0V", NULL };
   adw_about_dialog_add_acknowledgement_section(ad, "Vendored libraries",
                                                vendored);

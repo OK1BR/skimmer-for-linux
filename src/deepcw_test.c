@@ -567,6 +567,13 @@ int main(void) {
     check("a channel carries the loaded model's contract",
           okc && dbg.model.bins == mc.bins && dbg.model.stride == mc.stride &&
           dbg.model.noise_norm == mc.noise_norm);
+    /* what Preferences and About show: the file's name and its kind */
+    char *base = g_path_get_basename(mp);
+    const char *mi = skim_decode_deepcw_model_info();
+    printf("  model info: %s\n", mi ? mi : "(none)");
+    check("model info names the loaded file and its contract",
+          mi && g_str_has_prefix(mi, base) && strstr(mi, " bins, a row per "));
+    g_free(base);
     be->channel_free(stc);
     g_free(mp);
   }

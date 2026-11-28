@@ -8,6 +8,9 @@ gate-count and headless-check narration, from the work-queue write-up when the
 queue went to GitHub Issues (BACKLOG SKM-3; last full version: commit 96606bf).
 Upstream: <https://github.com/e04/deepcw-engine> (model + minimal Python/Node
 example), demo front-end <https://github.com/e04/web-deep-cw-decoder>.
+Everything down to the last section was measured on upstream's FIRST model
+(June 2026, AGPL-3.0-only). In October 2026 upstream replaced it with a v2
+pair under MIT; what those two ask for, cost and read is the last section.
 
 ## Why a second backend
 
@@ -483,3 +486,147 @@ and through the whole offline pipeline with a strong carrier beside the
 station (so the mute clicks): the call reaches the text AND the station table
 while the hold lasts — red with the live-end scan disabled ("OK1B", no
 station). `SKIM_DEEPCW_FLUSH=0` restores the old path for A/B replays.
+
+## Upstream's v2 models — what each asks for, costs and reads (gh#42)
+
+**What changed upstream** (the repository cloned and read 2026-11-28).
+`c18fce5` "v2", 2026-10-24: `model.onnx` replaced (15 139 839 → 15 054 698
+bytes, sha256 `cd5ee381…a28773ae`) and a second file added,
+`model_narrow.onnx` (1 185 741 bytes, sha256 `fc80c4ba…403c46e5`), by its
+README "a faster, narrow-band model for multi-channel decoding". `79104fb`
+"mit license", 2026-10-26: AGPL-3.0-only → MIT. The first model stays what
+it was — AGPL, sha256 `ef120799…bdc1fe02`, commit `8e264d2`.
+
+**Neither v2 file is a drop-in.** The metadata beside each model
+(`<model>.json`) says what it wants, and three things differ from the first
+model:
+
+| | first model | v2 `model.onnx` | v2 `model_narrow.onnx` |
+|---|---|---|---|
+| bins of 12.5 Hz | 65 (400–1200 Hz) | 65 (400–1200 Hz) | 3 (787.5–812.5 Hz) |
+| `normalization` | `log1p` | `noise_q90_log1p` | `noise_q90_log1p` |
+| output rows | one per hop | one per two hops (`output_time_stride` 2) | one per two hops |
+
+`noise_q90_log1p`, from upstream's example: the window's magnitudes are
+divided by a noise level — the 0.9 quantile of all its cells over
+√(−2 ln 0.1), the Rayleigh parameter of noise magnitudes, floored at a
+thousandth of the peak — and then log1p. (The example's absolute floor of
+1e-5 belongs to full-scale audio and has no meaning on our magnitudes.)
+
+**As built.** The backend reads the contract from the metadata
+(`skim_decode_deepcw_model_contract`; no file = the first model's) and
+refuses what it cannot feed (another bin width or hop, an unknown
+normalisation, an even or too wide tile). A 65-bin model gets the channel's
+11 bins at the tile centre and zeros beside them, as before. The narrow
+model gets the strongest of the 11 bins over the window and one either side
+— so it reads ONE line of the channel, ±18.75 Hz around it, where the wide
+models see everything within ±62.5 Hz. The commit rule runs on rows mapped
+back to hop frames (`skim_deepcw_commit_rows`): cursor, tail guard, draft
+bar and the TX-hold flush still count 16 ms frames, and a window starts on
+a multiple of the stride so a re-read spike lands on the row it had a tick
+before. With the first model the decode tap is byte-identical to the build
+before (three minutes of the 2026-11-01 evening, 2884 lines).
+`SKIM_DEEPCW_MODEL=<file>` picks the model; Preferences → Decoding and
+About name the file that is loaded and its contract (two models share the
+name `model.onnx`).
+
+**Synthetic stations** — known text through the whole offline pipeline
+(channelizer → backend → decode tap), random calls in contest phrases,
+20–36 WPM, carriers within 50 Hz of a channel centre, 2 × 16 stations ×
+45 s = 2310 characters per point, character error rate (words joined):
+
+| SNR in 500 Hz | first model | v2 standard | v2 narrow |
+|---|---|---|---|
+| −4 dB | 40.0 % | 26.5 % | 27.7 % |
+| −2 dB | 9.7 % | 4.6 % | 5.6 % |
+| 0 dB | 1.43 % | 0.56 % | 1.08 % |
+| +2 dB | 0.09 % | 0.13 % | 0.22 % |
+| +4 … +15 dB | ≤ 0.09 % | ≤ 0.09 % | ≤ 0.04 % |
+
+So v2 standard gains about 2 dB at the weak end and the narrow model sits
+within half a dB of it. Whole calls copied at −2 dB: 88.9 / 96.3 / 93.1 %.
+
+**Cost of one model run** over a 10 s window (625 frames), ONNX Runtime
+1.29. CPU = Core Ultra 7 265, measured while three replays ran beside it;
+GPU = RTX 5070 shared with the live instance and a game, so both columns
+are the machine in use, not an idle bench:
+
+| | first model | v2 standard | v2 narrow |
+|---|---|---|---|
+| CPU, 1 thread, batch 1 | 106 ms | 47 ms | 4.9 ms |
+| CPU, 4 threads, batch 1 | 40 ms | 19 ms | 3.5 ms |
+| CPU, 4 threads, batch 32, per window | 38 ms | 17 ms | 2.0 ms |
+| CUDA, batch 1 | 3.1–3.8 ms | 1.9–3.1 ms | 1.3–1.4 ms |
+| CUDA, batch 32, per window | 2.2–2.5 ms | 0.9–1.0 ms | 0.14–0.15 ms |
+| GPU memory of the process, batch 1 | 372 MiB | 340 MiB | 316 MiB |
+| GPU memory of the process, batches up to 32 | 2422 MiB | 822 MiB | 564 MiB |
+
+Whole replays on the CPU (4 intra-op threads, three replays at a time; the
+channelizer and the per-channel DFT are the same for every model): the
+80 m evening — first model about 0.6× real time (2026-11-21, two at a
+time), v2 standard 0.8–0.9×, narrow 3.3–3.6×; 40 minutes of a contest on
+20 m — 0.25× / 0.47× / 2.5×. **The narrow model reads a contest band on
+the CPU faster than real time; the first model needs the GPU for that.**
+
+**Recorded air against the RBN archive** (`docs/BENCH.md`; both halves of a
+recording replayed from the same frames for every model). The 80 m evening
+of 2026-11-01, 5 h 27 min:
+
+| | feed units | confirmed | look-alike | unconfirmed | table: calls | confirmed | look-alike |
+|---|---|---|---|---|---|---|---|
+| first model | 141 | 131 | 2 | 8 | 437 | 159 | 68 |
+| v2 standard | 137 | 129 | 4 | 4 | 469 | 164 | 81 |
+| v2 narrow | 141 | 130 | 6 | 5 | 433 | 164 | 62 |
+
+The first 40 minutes of the 2026-11-21 contest recording on 20 m (four
+10-minute pieces, the table summed over them; the classical decoder's tap
+cut the same way for scale):
+
+| | feed units | confirmed | look-alike | unconfirmed | table: calls | confirmed | look-alike |
+|---|---|---|---|---|---|---|---|
+| first model | 120 | 115 | 2 | 3 | 685 | 542 | 30 |
+| v2 standard | 124 | 117 | 1 | 6 | 737 | 564 | 36 |
+| v2 narrow | 116 | 112 | 0 | 4 | 727 | 567 | 32 |
+| classical cw-v2 | 70 | 67 | 0 | 3 | 574 | 459 | 20 |
+
+Read with the bench's noise floor in mind (about five units over an
+evening for cw-v2; DeepCW's own floor was not measured): **on recorded air
+the three models are not told apart.** Any two of them differ in about a
+quarter of their units on the 80 m evening while the confirmed counts sit
+within two. The narrow model's six look-alike units there (OK2B, PA3B,
+DA6GE, SA6BOC, DG3XIZ, DK5JL) are readings the first model's tap holds too
+(OK2B 2× against 5×, DA6GE 2× against 3×, SA6BOC 1× against 2×) — one
+reading either side of the feed's bar, not another kind of error. What does
+differ is the text ahead of the rules: the narrow model hands on a third
+fewer decodes on 80 m (174 149 against 259 289) at a higher mean posterior
+(0.75 against 0.62), glues fewer words (5.5–6.9 % of words longer than ten
+characters against 7.7–8.5 %; v2 standard 9.1–10.9 %) and tears a few more
+(15 % single-character words against 12–13 %).
+
+**Tried and left out.** (1) Noise at the tile's own level in the 54 bins
+beside the channel, so the wide v2 tile looks like the audio it was trained
+on: the model reads the same with zeros there (a first sweep with one
+station on a channel border in it: 9.2 / 5.7 / 7.2 % with zeros against
+9.0 / 5.7 / 7.0 % with the noise, at 0 / 4 / 9 dB). (2) The band's noise density (the pipeline's median, `docs/SNR.md`)
+in place of the tile's own quantile: the same for v2 standard (0.52 against
+0.56 % at 0 dB, 26.3 against 26.5 % at −4 dB), worse for the narrow model (39.7 % against 27.7 % at −4 dB, 8.5 % against 5.6 % at −2 dB)
+— three bins on a line hold mostly signal, and the model was trained on what
+the quantile makes of that.
+
+**Seen on the way, not a property of any model (synthetic only, not
+verified on air).** A station close to the border between two channels
+reads badly: 9 dB in 500 Hz, every carrier at the same offset from its
+channel centre — clean at 50 Hz for all three; at 57 Hz 27 % / 81 % / 54 %
+character errors (first / v2 standard / narrow), nearly all of it inserted
+text, both neighbouring channels delivering the same station; at 60 and
+62.5 Hz the first model reads garbage (55–69 %) and the v2 pair doubles
+(21 %). The channel is ±62.5 Hz, so the zone is about a seventh of the
+band.
+
+**Not done.** Upstream's example now carries its own streaming rule (a
+posterior stitcher: windows of up to 12 s every second, log-probabilities
+averaged across overlapping windows under ramped weights, a word boundary
+wherever two characters are 134 hops — 2 s — of blanks apart without a
+space). Under MIT it may be ported, which the unlicensed web repo ruled out
+in September; the blank-run boundary is the cheap candidate for the gaps the
+model omits after a long pause ("Word gaps" above). Not measured here.

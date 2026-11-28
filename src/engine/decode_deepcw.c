@@ -146,6 +146,7 @@ static DcwSess        *g_cur;           /* under g_lock                   */
 static GError         *g_load_err;
 static gboolean        g_tried;
 static char           *g_rt_info;
+static char           *g_model_info;    /* file name + contract, for the UI */
 static char           *g_device;        /* set_device(); NULL = env/cpu   */
 
 static DcwSess *sess_acquire(void) {
@@ -177,6 +178,7 @@ void skim_decode_deepcw_reset(void) {
   g_tried = FALSE;
   g_clear_error(&g_load_err);
   g_clear_pointer(&g_rt_info, g_free);
+  g_clear_pointer(&g_model_info, g_free);
   g_mutex_unlock(&g_lock);
   sess_release(old);
 }
@@ -283,6 +285,15 @@ static gboolean ensure_session(GError **error) {
           g_rt_info = g_strdup_printf("%s via %s, %s", skim_ort_version(g_ort),
                                       skim_ort_library(g_ort),
                                       skim_ort_session_device(ss));
+          {
+            char *base = g_path_get_basename(model);
+            g_model_info = g_strdup_printf("%s (%u bins, a row per %u hop%s, %s)",
+                                           base, mc.bins, mc.stride,
+                                           mc.stride > 1 ? "s" : "",
+                                           mc.noise_norm ? "noise-normalised"
+                                                         : "peak-normalised");
+            g_free(base);
+          }
           g_message("deepcw: ONNX Runtime %s, model %s (%u bins, a frame per "
                     "%u hop%s, %s), in '%s' out '%s', %d threads, batch %d",
                     g_rt_info, model, mc.bins, mc.stride, mc.stride > 1 ? "s" : "",
@@ -306,6 +317,7 @@ gboolean skim_decode_deepcw_available(GError **error) {
 }
 
 const char *skim_decode_deepcw_runtime_info(void) { return g_rt_info; }
+const char *skim_decode_deepcw_model_info(void) { return g_model_info; }
 
 /* ---- the commit rule (pure) ---------------------------------------------- */
 typedef struct { guint8 cls; guint64 t; float p; } Spike;

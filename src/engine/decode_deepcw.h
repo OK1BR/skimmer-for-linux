@@ -68,6 +68,10 @@ gboolean skim_decode_deepcw_model_contract(const char *model_path,
 
 /* "1.30.0 via libonnxruntime.so.1, CUDA:0" once loaded, NULL before. */
 const char *skim_decode_deepcw_runtime_info(void);
+/* Which model is loaded and what it asks for — "model_narrow.onnx (3 bins,
+ * a row per 2 hops, noise-normalised)" — once loaded, NULL before. Two
+ * models may share a file name; the contract tells them apart. */
+const char *skim_decode_deepcw_model_info(void);
 
 /* Inference device for the NEXT session: "cpu" (default) or "cuda"
  * (SKIM_DEEPCW_DEVICE is the env spelling for replays). A device that is
