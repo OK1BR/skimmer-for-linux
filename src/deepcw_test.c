@@ -486,6 +486,89 @@ int main(void) {
     g_free(dir);
   }
 
+  /* ---- (A6) the models a machine has, and which one runs (gh#42) -------- */
+  printf("[A6] models directory → the list, the strongest, a chosen file\n");
+  {
+    char *dir = g_dir_make_tmp("skimmer-deepcw-models-XXXXXX", NULL);
+    check("temp models dir", dir != NULL);
+    static const char *HEAD = "{ \"blank_index\": 41, \"sample_rate\": 3200, \"fft_length\": 256, "
+                              "\"hop_length\": 48, \"num_classes\": 42, ";
+    static const char *V1 = "\"spectrogram_frequency_bins\": 65, \"normalization\": \"log1p\" }";
+    static const char *V2 = "\"output_time_stride\": 2, \"spectrogram_frequency_bins\": 65, "
+                            "\"normalization\": \"noise_q90_log1p\", \"noise_level_quantile\": 0.9 }";
+    static const char *NR = "\"output_time_stride\": 2, \"spectrogram_frequency_bins\": 3, "
+                            "\"normalization\": \"noise_q90_log1p\", \"noise_level_quantile\": 0.9 }";
+    static const char *BAD = "\"spectrogram_frequency_bins\": 65, \"normalization\": \"cmvn\" }";
+#define PUT(name, tail) do { \
+      char *_m = g_build_filename(dir, name, NULL); \
+      char *_j = g_strconcat(_m, ".json", NULL); \
+      char *_b = g_strconcat(HEAD, tail, NULL); \
+      g_file_set_contents(_m, "onnx", -1, NULL); \
+      if (tail[0]) g_file_set_contents(_j, _b, -1, NULL); \
+      g_free(_b); g_free(_j); g_free(_m); } while (0)
+#define ENDS(path, name) (g_str_has_suffix(path, G_DIR_SEPARATOR_S name))
+    if (dir) {
+      char *p = skim_decode_deepcw_resolve_model(dir, NULL);
+      GPtrArray *a = skim_decode_deepcw_models(dir);
+      check("empty directory: no models, the path names where model.onnx goes",
+            a->len == 0 && ENDS(p, "model.onnx"));
+      g_free(p); g_ptr_array_free(a, TRUE);
+
+      PUT("model.onnx", V1);                       /* an install of before  */
+      p = skim_decode_deepcw_resolve_model(dir, "");
+      a = skim_decode_deepcw_models(dir);
+      check("only the first model: it is listed as v1 and it runs",
+            a->len == 1 && ENDS(p, "model.onnx") &&
+            strcmp(((SkimDeepcwModelFile *)g_ptr_array_index(a, 0))->kind, "v1") == 0);
+      g_free(p); g_ptr_array_free(a, TRUE);
+
+      PUT("model_narrow.onnx", NR);
+      p = skim_decode_deepcw_resolve_model(dir, NULL);
+      check("the narrow model beside it: the narrow one is the stronger", ENDS(p, "model_narrow.onnx"));
+      g_free(p);
+
+      PUT("model_v2.onnx", V2);
+      PUT("broken.onnx", BAD);                     /* metadata we cannot feed */
+      PUT("bare.onnx", "");                        /* no metadata = first model's */
+      a = skim_decode_deepcw_models(dir);
+      p = skim_decode_deepcw_resolve_model(dir, NULL);
+      gboolean order = a->len == 4;
+      if (order) {
+        const SkimDeepcwModelFile *f0 = g_ptr_array_index(a, 0), *f1 = g_ptr_array_index(a, 1),
+                                  *f2 = g_ptr_array_index(a, 2), *f3 = g_ptr_array_index(a, 3);
+        printf("      listed: %s (%s), %s (%s), %s (%s), %s (%s)\n", f0->file, f0->kind,
+               f1->file, f1->kind, f2->file, f2->kind, f3->file, f3->kind);
+        order = strcmp(f0->file, "model_v2.onnx") == 0 && strcmp(f0->kind, "v2 standard") == 0 &&
+                strcmp(f1->file, "model_narrow.onnx") == 0 && strcmp(f1->kind, "v2 narrow") == 0 &&
+                strcmp(f2->file, "bare.onnx") == 0 && strcmp(f2->kind, "v1") == 0 &&
+                strcmp(f3->file, "model.onnx") == 0 && strcmp(f3->kind, "v1") == 0;
+      }
+      check("all three kinds: listed strongest first (v2 standard, v2 narrow, v1), "
+            "the file with metadata we cannot feed left out", order);
+      check("no choice → the strongest installed (v2 standard)", ENDS(p, "model_v2.onnx"));
+      g_free(p); g_ptr_array_free(a, TRUE);
+
+      p = skim_decode_deepcw_resolve_model(dir, "model.onnx");
+      check("a chosen file runs, whatever is stronger beside it", ENDS(p, "model.onnx"));
+      g_free(p);
+      p = skim_decode_deepcw_resolve_model(dir, "gone.onnx");
+      check("a chosen file that is gone → the strongest installed", ENDS(p, "model_v2.onnx"));
+      g_free(p);
+
+      static const char *F[] = { "model.onnx", "model_narrow.onnx", "model_v2.onnx", "broken.onnx", "bare.onnx" };
+      for (guint i = 0; i < G_N_ELEMENTS(F); i++) {
+        char *m = g_build_filename(dir, F[i], NULL);
+        char *j = g_strconcat(m, ".json", NULL);
+        remove(m); remove(j);
+        g_free(j); g_free(m);
+      }
+      g_rmdir(dir);
+    }
+#undef PUT
+#undef ENDS
+    g_free(dir);
+  }
+
   printf("[B] tile builder + gate (no model needed)\n");
   const SkimDecodeBackend *be = skim_decode_deepcw();
   {
@@ -571,8 +654,9 @@ int main(void) {
     char *base = g_path_get_basename(mp);
     const char *mi = skim_decode_deepcw_model_info();
     printf("  model info: %s\n", mi ? mi : "(none)");
-    check("model info names the loaded file and its contract",
-          mi && g_str_has_prefix(mi, base) && strstr(mi, " bins, a row per "));
+    check("model info names the loaded file, its kind and its contract",
+          mi && g_str_has_prefix(mi, base) && strstr(mi, " bins, a row per ") &&
+          (strstr(mi, "— v1 (") || strstr(mi, "— v2 standard (") || strstr(mi, "— v2 narrow (")));
     g_free(base);
     be->channel_free(stc);
     g_free(mp);

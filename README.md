@@ -166,6 +166,7 @@ the key for each row is given here so the file can be edited directly.
 | Mode | `[decode] mode` | `cw` or `rtty` — the whole segment decodes as one mode; changing it reconnects |
 | CW engine | `[decode] engine` | `v2` — "Classical (v2)", the soft-decision Viterbi decoder, default — or `deepcw` — "DeepCW (neural)" |
 | Device | `[decode] device` | `cpu` or `cuda`, shown for DeepCW only |
+| Model | `[decode] model` | Which DeepCW model runs: a file name from the models directory, or empty — "Strongest installed", the default. Shown for DeepCW only |
 | Keep MASTER.SCP current | `[scp] auto_update` | Default on; see below |
 | Loaded list | — | Read-only: release and call count of the list in use |
 
@@ -252,16 +253,32 @@ switch on, a file copied in by hand is replaced at the next check.
 ## The DeepCW engine
 
 `decode_deepcw` runs the published [DeepCW](https://github.com/e04/deepcw-engine)
-model (a Conformer + CTC network, AGPL-3.0-only, not part of this repository)
-through ONNX Runtime. To use it:
+models (Conformer + CTC networks by e04, not part of this repository) through
+ONNX Runtime. To use it:
 
 1. Install an ONNX Runtime with a C API — on Arch, `onnxruntime` or
    `onnxruntime-cuda` for the GPU. `SKIM_ORT_LIB=<path>` points at a library
    that is not on the loader path.
-2. Put the model at
-   `~/.local/share/skimmer-for-linux/models/deepcw/model.onnx`.
+2. Copy the model files from the `deepcw-engine` repository into
+   `~/.local/share/skimmer-for-linux/models/deepcw/`, each with its metadata
+   beside it: `model.onnx` and `model.onnx.json`, and, for the narrow model,
+   `model_narrow.onnx` and `model_narrow.onnx.json`.
 3. Preferences → Decoding → CW engine → DeepCW. The subtitle of that row says
    whether the engine is available on this machine.
+
+Preferences → Decoding → Model lists the models that directory holds. A model
+is told by its metadata, not by its name, so a file can be renamed to keep
+several side by side.
+
+| Model | What it is |
+| --- | --- |
+| v2 standard | Upstream's `model.onnx` since October 2026 (MIT, 15 MB). The strongest — it reads the weakest signals — and the default when it is installed. Give it a GPU: on a busy band the CPU does not keep up with it. |
+| v2 narrow | Upstream's `model_narrow.onnx` (MIT, 1.2 MB). On recorded air it copied as many stations as the standard model at about a tenth of the cost, and it reads a contest band on the CPU faster than real time. |
+| v1 | Upstream's `model.onnx` before October 2026 (AGPL-3.0-only). Still supported. |
+
+With no choice made, the strongest model installed runs; a chosen file that is
+gone falls back the same way. The row's subtitle names the model that is
+loaded.
 
 The model reads whole words a second or two behind the keying, so its text
 arrives later than the classical decoder's; the uncommitted tail is shown in
@@ -275,7 +292,7 @@ log and keeps decoding with v2.
 | `~/.config/skimmer-for-linux/settings.ini` | All settings |
 | `~/.config/skimmer-for-linux/master.scp` | Super Check Partial call list (`.state` records the update rate limits) |
 | `~/.local/share/skimmer-for-linux/` | Decode logs, one file per day |
-| `~/.local/share/skimmer-for-linux/models/deepcw/` | DeepCW model, if installed |
+| `~/.local/share/skimmer-for-linux/models/deepcw/` | DeepCW models, if installed |
 
 ## Environment variables
 
@@ -290,6 +307,7 @@ switches that are not:
 | `SKIM_TONE_SPLIT=1` | Decode two stations in one channel separately — opt-in, awaiting its live validation |
 | `SKIM_TONE_FOCUS=1` | Narrow the channel filter onto a lone carrier (implies the splitter) — same status |
 | `SKIM_ORT_LIB=<path>` | ONNX Runtime library for DeepCW |
+| `SKIM_DEEPCW_MODEL=<file.onnx>` | Run this DeepCW model file, whatever Preferences says |
 | `SKIM_SCP_URL=<url>` | Take the call list from somewhere else |
 
 ## Licence

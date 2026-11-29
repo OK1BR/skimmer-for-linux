@@ -45,8 +45,10 @@ const SkimDecodeBackend *skim_decode_deepcw(void);
  * row, the pipeline logs it and falls back. */
 gboolean skim_decode_deepcw_available(GError **error);
 
-/* Resolved model path (SKIM_DEEPCW_MODEL or the default under the user
- * data dir) — informational, not necessarily existing. Caller frees. */
+/* Resolved model path — SKIM_DEEPCW_MODEL, else the file set_model() named
+ * if the models directory has it, else the strongest model installed there
+ * (skim_decode_deepcw_resolve_model). Informational, not necessarily
+ * existing. Caller frees. */
 char *skim_decode_deepcw_model_path(void);
 
 /* What a model file asks of its caller: deepcw-engine's metadata, read
@@ -66,11 +68,36 @@ typedef struct {
 gboolean skim_decode_deepcw_model_contract(const char *model_path,
                                            SkimDeepcwModel *m, GError **error);
 
+/* The models of this machine: every *.onnx in the models directory
+ * (~/.local/share/skimmer-for-linux/models/deepcw/, or `dir`) whose metadata
+ * this backend can feed, the strongest first — v2 standard, v2 narrow, the
+ * first model (v1), anything else — then by file name. A model is told by
+ * its metadata, never by its name: upstream's first model and its v2
+ * standard model are both called model.onnx. */
+typedef struct {
+  char           *file;      /* file name in the directory                 */
+  char           *path;
+  SkimDeepcwModel contract;
+  const char     *kind;      /* "v2 standard", "v2 narrow", "v1", "other"  */
+  int             rank;      /* 0 = the strongest                          */
+} SkimDeepcwModelFile;
+char      *skim_decode_deepcw_models_dir(void);              /* caller frees */
+GPtrArray *skim_decode_deepcw_models(const char *dir);       /* of SkimDeepcwModelFile*;
+                                                              * g_ptr_array_free(a, TRUE) */
+/* The path a choice resolves to: `file` if the directory has that model,
+ * else the strongest one there, else "<dir>/model.onnx" (nothing is
+ * installed — the path the error will name). Caller frees. */
+char *skim_decode_deepcw_resolve_model(const char *dir, const char *file);
+/* The model file for the NEXT session — a file name in the models
+ * directory; NULL or "" = the strongest installed. Follow with
+ * skim_decode_deepcw_reset() to make a loaded session let go. */
+void skim_decode_deepcw_set_model(const char *file);
+
 /* "1.30.0 via libonnxruntime.so.1, CUDA:0" once loaded, NULL before. */
 const char *skim_decode_deepcw_runtime_info(void);
-/* Which model is loaded and what it asks for — "model_narrow.onnx (3 bins,
- * a row per 2 hops, noise-normalised)" — once loaded, NULL before. Two
- * models may share a file name; the contract tells them apart. */
+/* Which model is loaded and what it asks for — "model_narrow.onnx — v2
+ * narrow (3 bins, a row per 2 hops, noise-normalised)" — once loaded, NULL
+ * before. */
 const char *skim_decode_deepcw_model_info(void);
 
 /* Inference device for the NEXT session: "cpu" (default) or "cuda"

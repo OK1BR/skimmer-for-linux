@@ -526,9 +526,29 @@ bar and the TX-hold flush still count 16 ms frames, and a window starts on
 a multiple of the stride so a re-read spike lands on the row it had a tick
 before. With the first model the decode tap is byte-identical to the build
 before (three minutes of the 2026-11-01 evening, 2884 lines).
-`SKIM_DEEPCW_MODEL=<file>` picks the model; Preferences → Decoding and
-About name the file that is loaded and its contract (two models share the
-name `model.onnx`).
+Preferences → Decoding and About name the file that is loaded, its kind and
+its contract.
+
+**Which model runs** (Richard, 2026-11-29: "výchozí dej nejsilnější model od
+autora… a na výběr pak dej i ty další modely, ať si to může někdo
+přepnout"). The models directory
+(`~/.local/share/skimmer-for-linux/models/deepcw/`) is listed: every
+`*.onnx` whose metadata the backend can feed, told by that metadata and
+never by its name — upstream's first model and its v2 standard model are
+both `model.onnx`, so one of them is renamed where both are kept (here:
+`model.onnx` the first, `model_v2.onnx`, `model_narrow.onnx`). The order
+is strength: v2 standard, v2 narrow, v1. "Strongest" is upstream's own
+standing — its README calls the 65-bin file "the DeepCW model" and the
+narrow one "a faster, narrow-band model for multi-channel decoding"; its
+web app (read at 306cbab, 2026-11-28) runs the standard model for a single
+signal and for its benchmark and the narrow one only in its pile-up mode —
+and the synthetic sweep below agrees. Preferences → Decoding → Model offers
+"Strongest installed" (the default, `[decode] model` empty) and each file;
+a chosen file that is gone falls back to the strongest.
+`SKIM_DEEPCW_MODEL=<file>` overrides all of it for one run. What the
+default costs: v2 standard keeps up with a busy band only on the GPU (see
+the replay speeds below), which is why the narrow model is in the list and
+named in the README as the one for a CPU.
 
 **Synthetic stations** — known text through the whole offline pipeline
 (channelizer → backend → decode tap), random calls in contest phrases,

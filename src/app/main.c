@@ -129,6 +129,10 @@ typedef struct {
   guint           dcw_device;    /* DeepCW inference device: 0 = CPU,
                                   * 1 = GPU (CUDA) (persisted [decode]
                                   * device); unusable → CPU with a reason   */
+  char           *dcw_model;     /* DeepCW model: a file name in the models
+                                  * directory, "" = the strongest installed
+                                  * (persisted [decode] model); a file that
+                                  * is gone falls back to the strongest     */
   SkimRbnFeed    *rbn;           /* RBN telnet server — app-owned so
                                   * aggregator sessions ride out reconnects   */
   gboolean        rbn_enabled;   /* persisted [rbn]                           */
@@ -1234,6 +1238,20 @@ static guint settings_load_device(void) {
   return v;
 }
 
+/* [decode] model = a file name in the DeepCW models directory; absent or
+ * empty = the strongest model installed. */
+static char *settings_load_model(void) {
+  char *path = settings_file();
+  GKeyFile *kf = g_key_file_new();
+  char *v = NULL;
+  if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+    v = g_key_file_get_string(kf, "decode", "model", NULL);
+  }
+  g_key_file_free(kf);
+  g_free(path);
+  return v ? g_strstrip(v) : g_strdup("");
+}
+
 /* MASTER.SCP auto-update: ON unless the user switched it off. */
 static gboolean settings_load_scp_auto(void) {
   char *path = settings_file();
@@ -1311,6 +1329,7 @@ static void settings_save(const App *app) {
   g_key_file_set_string(kf, "decode", "mode", app->dec_mode ? "rtty" : "cw");
   g_key_file_set_string(kf, "decode", "engine", app->cw_engine ? "deepcw" : "v2");
   g_key_file_set_string(kf, "decode", "device", app->dcw_device ? "cuda" : "cpu");
+  g_key_file_set_string(kf, "decode", "model", app->dcw_model ? app->dcw_model : "");
   g_key_file_set_boolean(kf, "spots", "cq_only", app->cq_only);
   g_key_file_set_integer(kf, "spots", "round_hz", (gint)app->spot_round);
   g_key_file_set_boolean(kf, "rbn", "enabled", app->rbn_enabled);
@@ -1765,7 +1784,7 @@ static void on_pref_kw_colours(AdwSwitchRow *r, GParamSpec *ps, gpointer user) {
   settings_save(app);
 }
 
-/* Engine row → the Device row shows only for DeepCW. */
+/* Engine row → the Device and Model rows show only for DeepCW. */
 static void on_pref_engine(AdwComboRow *r, GParamSpec *ps, gpointer user) {
   (void)ps;
   gtk_widget_set_visible(GTK_WIDGET(user), adw_combo_row_get_selected(r) == 1);
@@ -1793,6 +1812,7 @@ static void prefs_closed(AdwDialog *dlg, gpointer user) {
   GtkWidget *mrow = g_object_get_data(G_OBJECT(dlg), "mode-row");
   GtkWidget *erow = g_object_get_data(G_OBJECT(dlg), "engine-row");
   GtkWidget *drow = g_object_get_data(G_OBJECT(dlg), "device-row");
+  GtkWidget *nrow = g_object_get_data(G_OBJECT(dlg), "model-row");
   GtkWidget *sw   = g_object_get_data(G_OBJECT(dlg), "cq-row");
   GtkWidget *qrow = g_object_get_data(G_OBJECT(dlg), "round-row");
   GtkWidget *frow = g_object_get_data(G_OBJECT(dlg), "font-row");
@@ -1833,6 +1853,15 @@ static void prefs_closed(AdwDialog *dlg, gpointer user) {
   guint dec_mode = MIN(adw_combo_row_get_selected(ADW_COMBO_ROW(mrow)), 1u);
   guint cw_engine = MIN(adw_combo_row_get_selected(ADW_COMBO_ROW(erow)), 1u);
   guint dcw_device = MIN(adw_combo_row_get_selected(ADW_COMBO_ROW(drow)), 1u);
+  /* Model row: entry 0 = the strongest installed (""), then the files the
+   * row was built from. */
+  const char *dcw_model = "";
+  {
+    char **files = g_object_get_data(G_OBJECT(nrow), "model-files");
+    const guint sel = adw_combo_row_get_selected(ADW_COMBO_ROW(nrow));
+    if (files && sel >= 1 && sel <= g_strv_length(files)) { dcw_model = files[sel - 1]; }
+  }
+  gboolean model_changed = g_strcmp0(dcw_model, app->dcw_model) != 0;
   gboolean scp_auto = adw_switch_row_get_active(ADW_SWITCH_ROW(scprow));
   gboolean scp_changed = scp_auto != app->scp_auto;
   gboolean server_changed = g_strcmp0(server, app->server) != 0;
@@ -1901,17 +1930,22 @@ static void prefs_closed(AdwDialog *dlg, gpointer user) {
   if (device_changed) {
     app->dcw_device = dcw_device;
   }
+  if (model_changed) {
+    g_free(app->dcw_model);
+    app->dcw_model = g_strdup(dcw_model);
+  }
   if (server_changed || mode_changed || engine_changed ||
-      device_changed || cq_changed || round_changed || font_changed ||
-      rbn_changed || scp_changed) {
+      device_changed || model_changed || cq_changed || round_changed ||
+      font_changed || rbn_changed || scp_changed) {
     settings_save(app);
   }
   /* A device change only matters to a DeepCW pipeline: the loaded session
    * is dropped (workers finishing a window keep it alive) and the rebuild
    * below reloads it on the new device. */
-  const gboolean device_rebuild = device_changed && app->cw_engine;
-  if (device_changed) {
+  const gboolean device_rebuild = (device_changed || model_changed) && app->cw_engine;
+  if (device_changed || model_changed) {
     skim_decode_deepcw_set_device(app->dcw_device ? "cuda" : "cpu");
+    skim_decode_deepcw_set_model(app->dcw_model);
     skim_decode_deepcw_reset();
   }
   /* The pipeline's config carries the feed pointer — an RBN change needs a
@@ -2038,6 +2072,53 @@ static void prefs_open(GtkButton *btn, gpointer user) {
   gtk_widget_set_visible(drow, app->cw_engine == 1);
   g_signal_connect(erow, "notify::selected", G_CALLBACK(on_pref_engine), drow);
   adw_preferences_group_add(ADW_PREFERENCES_GROUP(dgrp), drow);
+  /* Model: which DeepCW network runs. The list is what the models directory
+   * holds — each file told by its metadata, the strongest first — and the
+   * first entry follows the strongest one installed, which is the default.
+   * Shown for DeepCW only, like Device. */
+  GtkWidget *nrow = adw_combo_row_new();
+  adw_preferences_row_set_title(ADW_PREFERENCES_ROW(nrow), "Model");
+  {
+    GPtrArray *models = skim_decode_deepcw_models(NULL);
+    GStrvBuilder *labels = g_strv_builder_new(), *files = g_strv_builder_new();
+    guint sel = 0;
+    if (models->len) {
+      const SkimDeepcwModelFile *top = g_ptr_array_index(models, 0);
+      g_strv_builder_take(labels, g_strdup_printf("Strongest installed (%s)", top->kind));
+    } else {
+      g_strv_builder_add(labels, "Strongest installed (none found)");
+    }
+    for (guint i = 0; i < models->len; i++) {
+      const SkimDeepcwModelFile *f = g_ptr_array_index(models, i);
+      g_strv_builder_take(labels, g_strdup_printf("DeepCW %s — %s", f->kind, f->file));
+      g_strv_builder_add(files, f->file);
+      if (app->dcw_model && strcmp(app->dcw_model, f->file) == 0) { sel = i + 1; }
+    }
+    char **lv = g_strv_builder_end(labels);
+    adw_combo_row_set_model(ADW_COMBO_ROW(nrow),
+                            G_LIST_MODEL(gtk_string_list_new((const char *const *)lv)));
+    g_strfreev(lv);
+    g_object_set_data_full(G_OBJECT(nrow), "model-files", g_strv_builder_end(files),
+                           (GDestroyNotify)g_strfreev);
+    g_strv_builder_unref(labels);
+    g_strv_builder_unref(files);
+    adw_combo_row_set_selected(ADW_COMBO_ROW(nrow), sel);
+    char *dir = skim_decode_deepcw_models_dir();
+    const char *now = skim_decode_deepcw_model_info();
+    char *sub = g_strdup_printf("The network DeepCW decodes with: v2 standard "
+                                "reads the weakest signals, v2 narrow costs a "
+                                "tenth and suits a CPU, v1 is the model of "
+                                "June 2026.%s%s Model files (upstream's .onnx "
+                                "with its .json beside it) are read from %s",
+                                now ? " Now: " : "", now ? now : "", dir);
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(nrow), sub);
+    g_free(sub);
+    g_free(dir);
+    g_ptr_array_free(models, TRUE);
+  }
+  gtk_widget_set_visible(nrow, app->cw_engine == 1);
+  g_signal_connect(erow, "notify::selected", G_CALLBACK(on_pref_engine), nrow);
+  adw_preferences_group_add(ADW_PREFERENCES_GROUP(dgrp), nrow);
   adw_preferences_page_add(p_dec, ADW_PREFERENCES_GROUP(dgrp));
 
   /* Callsign dictionary: the site's own rule is that the user can switch
@@ -2224,6 +2305,7 @@ static void prefs_open(GtkButton *btn, gpointer user) {
   g_object_set_data(G_OBJECT(dlg), "mode-row", mrow);
   g_object_set_data(G_OBJECT(dlg), "engine-row", erow);
   g_object_set_data(G_OBJECT(dlg), "device-row", drow);
+  g_object_set_data(G_OBJECT(dlg), "model-row", nrow);
   g_object_set_data(G_OBJECT(dlg), "cq-row", sw);
   g_object_set_data(G_OBJECT(dlg), "round-row", qrow);
   g_object_set_data(G_OBJECT(dlg), "font-row", frow);
@@ -2581,6 +2663,8 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
   app->cw_engine    = settings_load_engine();
   app->dcw_device   = settings_load_device();
   skim_decode_deepcw_set_device(app->dcw_device ? "cuda" : "cpu");
+  app->dcw_model    = settings_load_model();
+  skim_decode_deepcw_set_model(app->dcw_model);
   app->cq_only      = settings_load_cq_only();
   app->spot_round   = settings_load_spot_round();
   app->decode_font  = settings_load_decode_font();

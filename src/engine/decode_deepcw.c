@@ -148,6 +148,8 @@ static gboolean        g_tried;
 static char           *g_rt_info;
 static char           *g_model_info;    /* file name + contract, for the UI */
 static char           *g_device;        /* set_device(); NULL = env/cpu   */
+static char           *g_model_file;    /* set_model(); NULL = the strongest
+                                         * model installed                 */
 
 static DcwSess *sess_acquire(void) {
   g_mutex_lock(&g_lock);
@@ -183,11 +185,107 @@ void skim_decode_deepcw_reset(void) {
   sess_release(old);
 }
 
-char *skim_decode_deepcw_model_path(void) {
+char *skim_decode_deepcw_models_dir(void) {
+  return g_build_filename(g_get_user_data_dir(), "skimmer-for-linux",
+                          "models", "deepcw", NULL);
+}
+
+void skim_decode_deepcw_set_model(const char *file) {
+  g_mutex_lock(&g_lock);
+  g_free(g_model_file);
+  g_model_file = file && file[0] ? g_strdup(file) : NULL;
+  g_mutex_unlock(&g_lock);
+}
+
+/* g_lock held, or a caller that passes its own file. */
+static char *model_path_for(const char *file) {
   const char *env = g_getenv("SKIM_DEEPCW_MODEL");
   if (env && env[0]) { return g_strdup(env); }
-  return g_build_filename(g_get_user_data_dir(), "skimmer-for-linux",
-                          "models", "deepcw", "model.onnx", NULL);
+  return skim_decode_deepcw_resolve_model(NULL, file);
+}
+
+char *skim_decode_deepcw_model_path(void) {
+  g_mutex_lock(&g_lock);
+  char *file = g_strdup(g_model_file);
+  g_mutex_unlock(&g_lock);
+  char *path = model_path_for(file);
+  g_free(file);
+  return path;
+}
+
+/* ---- the models a machine has -------------------------------------------- */
+/* Strongest first: upstream calls the 65-bin file "the DeepCW model" and
+ * the narrow one "a faster, narrow-band model for multi-channel decoding";
+ * on synthetic stations (docs/DEEPCW.md, gh#42) v2 standard reads about
+ * 2 dB deeper than the first model and the narrow one half a dB behind it. */
+static void model_classify(const SkimDeepcwModel *m, int *rank, const char **kind) {
+  if (m->bins == DCW_BINS && m->stride == 2 && m->noise_norm) {
+    *rank = 0; *kind = "v2 standard";
+  } else if (m->bins < DCW_KEEP && m->noise_norm) {
+    *rank = 1; *kind = "v2 narrow";
+  } else if (m->bins == DCW_BINS && m->stride == 1 && !m->noise_norm) {
+    *rank = 2; *kind = "v1";
+  } else {
+    *rank = 3; *kind = "other";
+  }
+}
+
+static void model_file_free(gpointer p) {
+  SkimDeepcwModelFile *f = p;
+  g_free(f->file);
+  g_free(f->path);
+  g_free(f);
+}
+
+static gint model_file_cmp(gconstpointer a, gconstpointer b) {
+  const SkimDeepcwModelFile *x = *(SkimDeepcwModelFile *const *)a;
+  const SkimDeepcwModelFile *y = *(SkimDeepcwModelFile *const *)b;
+  return x->rank != y->rank ? x->rank - y->rank : strcmp(x->file, y->file);
+}
+
+GPtrArray *skim_decode_deepcw_models(const char *dir) {
+  char *d = dir ? g_strdup(dir) : skim_decode_deepcw_models_dir();
+  GPtrArray *a = g_ptr_array_new_with_free_func(model_file_free);
+  GDir *gd = g_dir_open(d, 0, NULL);
+  const char *name;
+  while (gd && (name = g_dir_read_name(gd)) != NULL) {
+    if (!g_str_has_suffix(name, ".onnx")) continue;
+    char *path = g_build_filename(d, name, NULL);
+    SkimDeepcwModel mc;
+    if (!g_file_test(path, G_FILE_TEST_IS_REGULAR) ||
+        !skim_decode_deepcw_model_contract(path, &mc, NULL)) {
+      g_free(path);                      /* not a model this backend can feed */
+      continue;
+    }
+    SkimDeepcwModelFile *f = g_new0(SkimDeepcwModelFile, 1);
+    f->file = g_strdup(name);
+    f->path = path;
+    f->contract = mc;
+    model_classify(&mc, &f->rank, &f->kind);
+    g_ptr_array_add(a, f);
+  }
+  if (gd) { g_dir_close(gd); }
+  g_ptr_array_sort(a, model_file_cmp);
+  g_free(d);
+  return a;
+}
+
+char *skim_decode_deepcw_resolve_model(const char *dir, const char *file) {
+  char *d = dir ? g_strdup(dir) : skim_decode_deepcw_models_dir();
+  char *path = NULL;
+  GPtrArray *a = skim_decode_deepcw_models(d);
+  for (guint i = 0; file && file[0] && i < a->len; i++) {
+    const SkimDeepcwModelFile *f = g_ptr_array_index(a, i);
+    if (strcmp(f->file, file) == 0) { path = g_strdup(f->path); break; }
+  }
+  if (!path && a->len) {
+    path = g_strdup(((const SkimDeepcwModelFile *)g_ptr_array_index(a, 0))->path);
+  }
+  /* nothing installed: where upstream's model.onnx goes (the error names it) */
+  if (!path) { path = g_build_filename(d, "model.onnx", NULL); }
+  g_ptr_array_free(a, TRUE);
+  g_free(d);
+  return path;
 }
 
 /* One number / one string of the flat metadata object (no JSON parser in
@@ -263,7 +361,7 @@ static gboolean ensure_session(GError **error) {
   g_mutex_lock(&g_lock);
   if (!g_tried) {
     g_tried = TRUE;
-    char *model = skim_decode_deepcw_model_path();
+    char *model = model_path_for(g_model_file);
     if (!g_file_test(model, G_FILE_TEST_IS_REGULAR)) {
       g_set_error(&g_load_err, SKIM_ORT_ERROR, 10,
                   "model file not found: %s", model);
@@ -287,8 +385,10 @@ static gboolean ensure_session(GError **error) {
                                       skim_ort_session_device(ss));
           {
             char *base = g_path_get_basename(model);
-            g_model_info = g_strdup_printf("%s (%u bins, a row per %u hop%s, %s)",
-                                           base, mc.bins, mc.stride,
+            int rank; const char *kind;
+            model_classify(&mc, &rank, &kind);
+            g_model_info = g_strdup_printf("%s — %s (%u bins, a row per %u hop%s, %s)",
+                                           base, kind, mc.bins, mc.stride,
                                            mc.stride > 1 ? "s" : "",
                                            mc.noise_norm ? "noise-normalised"
                                                          : "peak-normalised");

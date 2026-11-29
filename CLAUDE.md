@@ -110,10 +110,12 @@ here; what was done and why is in git.
   A third backend, DeepCW (neural, ONNX Runtime via `dlopen`, model outside
   git), is chosen in Preferences → Decoding; without the runtime or the model
   the pipeline falls back to v2. It runs upstream's first model or either
-  of the v2 pair (standard, narrow), by the metadata beside the model file;
-  `SKIM_DEEPCW_MODEL` picks the file. On recorded air the three are not
-  told apart and the narrow one costs about a tenth (#42; `docs/DEEPCW.md`, last
-  section).
+  of the v2 pair (standard, narrow), told by the metadata beside each model
+  file. Preferences → Decoding → Model lists what the models directory
+  holds; the default is the strongest installed — v2 standard, then v2
+  narrow, then v1 (Richard, 2026-11-29) — and `SKIM_DEEPCW_MODEL` overrides
+  it for a run. On recorded air the three are not told apart and the narrow
+  one costs about a tenth (#42; `docs/DEEPCW.md`, last section).
 - **`meson test` = 15 gates.** It does NOT relink the app — build
   `ninja skimmer-for-linux` explicitly or an old binary keeps running.
 - **The dB of a spot is SNR in 500 Hz** — CW Skimmer's scale, so the figure
