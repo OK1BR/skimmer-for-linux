@@ -47,6 +47,22 @@ void skim_pane_log_apply(SkimPaneLog *pl, const SkimPaneOp *op);
  * only when it must. */
 void skim_pane_log_trim_head(SkimPaneLog *pl, gsize bytes);
 
+/* The widget that shows a log mirrors its over region as its own tail. How
+ * many chars of that tail an over op takes back before the op's text goes
+ * in: `shown` = chars the widget holds, `region` = its live region,
+ * `log_region` = the log's region before the op was applied to it.
+ *
+ * `orphan`: the log that put the widget's region there is gone (its slot
+ * left the frequency table, gh#41), and the log the op was applied to never
+ * saw that region — its own says 0. The engine's over runs on regardless, so
+ * the op replaces what the widget holds; asking the new log instead left
+ * the old region standing and set the next one behind it, every half
+ * second ("OK11BBR", "TEEST" read like a decoder gone wrong).
+ * Not an orphan: a region whose log lives belongs to a neighbour the pane
+ * routes as well, and stays. */
+gsize skim_pane_mirror_take(const SkimPaneOp *op, gsize shown, gsize region,
+                            gsize log_region, gboolean orphan);
+
 G_END_DECLS
 
 #endif /* SKIMMER_PANE_LOG_H */

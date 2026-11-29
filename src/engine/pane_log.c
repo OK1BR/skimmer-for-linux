@@ -83,6 +83,24 @@ void skim_pane_log_apply(SkimPaneLog *pl, const SkimPaneOp *op) {
   }
 }
 
+gsize skim_pane_mirror_take(const SkimPaneOp *op, gsize shown, gsize region,
+                            gsize log_region, gboolean orphan) {
+  gsize del = 0;
+  switch (op->kind) {
+  case SKIM_PANE_OP_APPEND:
+    break;
+  case SKIM_PANE_OP_OPEN:              /* the shown draft, and a region that
+                                        * was never sealed — eat both        */
+    del = (gsize)op->erase + region;
+    break;
+  case SKIM_PANE_OP_SET:
+  case SKIM_PANE_OP_CLOSE:
+    del = orphan ? region : MIN(region, log_region);
+    break;
+  }
+  return MIN(del, shown);
+}
+
 void skim_pane_log_trim_head(SkimPaneLog *pl, gsize bytes) {
   bytes = MIN(bytes, pl->text->len);
   if (!bytes)

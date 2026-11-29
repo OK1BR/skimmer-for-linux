@@ -24,6 +24,7 @@
 #include "callsign.h"
 #include "cw_words.h"
 #include "pane_log.h"
+#include "freq_table.h"
 #include "spot_out.h"
 #include "decode_deepcw.h"
 #include "pipeline.h"
@@ -66,7 +67,6 @@
  * ±25 keeps a signal's own wobble and excludes the neighbour's. */
 #define FREQLOG_ROUTE_HZ  25.0
 #define FREQLOG_MAX       1024     /* cap on remembered frequency slots      */
-#define FREQLOG_BABBLE    512      /* below this many chars a slot is babble */
 /* Routing into the PANE while no station is fixed: an ear-tuned VFO sits
  * tens of Hz off the carrier (live 2026-07-16: station locked at +27 Hz,
  * the ±25 Hz route left the pane dead after a retune). Wider only in the
@@ -207,10 +207,12 @@ typedef struct {
   AdwWindowTitle *title;
   GtkLabel       *status;
   GtkWindow      *window;
-  GPtrArray      *freq_logs;     /* of FreqLog — decode history per frequency */
+  SkimFreqTable  *freq_logs;     /* decode history per frequency              */
   gsize           pane_over;     /* chars of the widget's live over region at
                                   * the buffer tail (phase B hybrid); plain
                                   * appends insert BEFORE it                  */
+  guint64         pane_over_id;  /* the slot that put the region there — it
+                                  * may leave the table before the widget     */
   GMutex          evq_lock;      /* guards evq + evq_scheduled                */
   GPtrArray      *evq;           /* engine events awaiting the main loop      */
   gboolean        evq_scheduled; /* a drain idle is already pending           */
@@ -247,58 +249,13 @@ static void tuned_label_update(App *app, const SkimStation *st) {
 /* --- per-frequency decode history ----------------------------------------------------
  * Decoded text is kept per frequency slot so switching stations shows what
  * happened THERE — the pane never mixes frequencies (contest-proof). The
- * tuned pane renders the slot the radio sits on and follows it live. */
+ * tuned pane renders the slot the radio sits on and follows it live. The
+ * table, and what leaves it when it is full, is engine/freq_table. */
 
-typedef struct {
-  double       freq_hz;                      /* follows the signal's drift   */
-  SkimPaneLog *log;                          /* text + live over region      */
-  gint64       last_seen;
-} FreqLog;
-
-static void freqlog_free(gpointer data) {
-  FreqLog *fl = data;
-  skim_pane_log_free(fl->log);
-  g_free(fl);
-}
-
-static FreqLog *freqlog_find(App *app, double freq_hz, double window_hz) {
-  FreqLog *best = NULL;
-  for (guint i = 0; i < app->freq_logs->len; i++) {
-    FreqLog *fl = g_ptr_array_index(app->freq_logs, i);
-    if (ABS(fl->freq_hz - freq_hz) <= window_hz &&
-        (!best || ABS(fl->freq_hz - freq_hz) < ABS(best->freq_hz - freq_hz))) {
-      best = fl;
-    }
-  }
-  return best;
-}
-
-static FreqLog *freqlog_get(App *app, double freq_hz) {
-  FreqLog *fl = freqlog_find(app, freq_hz, FREQLOG_ROUTE_HZ);
-  if (fl) { return fl; }
-  if (app->freq_logs->len >= FREQLOG_MAX) {
-    /* Evict BABBLE first: noise channels mint a slot for every E/T burst
-     * and pure LRU let them crowd out real histories — a station quiet for
-     * a few minutes came back to a wiped pane (Richard, 2026-07-16). A few
-     * chars of babble are worth less than any real history regardless of
-     * age; among peers the least recent goes. */
-    guint victim = 0;
-    for (guint i = 1; i < app->freq_logs->len; i++) {
-      FreqLog *a = g_ptr_array_index(app->freq_logs, i);
-      FreqLog *v = g_ptr_array_index(app->freq_logs, victim);
-      const gboolean ab = skim_pane_log_len(a->log) < FREQLOG_BABBLE;
-      const gboolean vb = skim_pane_log_len(v->log) < FREQLOG_BABBLE;
-      if ((ab && !vb) || (ab == vb && a->last_seen < v->last_seen)) {
-        victim = i;
-      }
-    }
-    g_ptr_array_remove_index_fast(app->freq_logs, victim);
-  }
-  fl = g_new0(FreqLog, 1);
-  fl->freq_hz = freq_hz;
-  fl->log     = skim_pane_log_new();
-  g_ptr_array_add(app->freq_logs, fl);
-  return fl;
+/* The slot an event on freq_hz belongs to, moved there and stamped seen. */
+static SkimFreqSlot *freqlog_get(App *app, double freq_hz) {
+  return skim_freq_table_get(app->freq_logs, freq_hz, FREQLOG_ROUTE_HZ,
+                             g_get_monotonic_time());
 }
 
 /* Re-resolve which station the pane is FIXED on. Sticky: while the fixed
@@ -498,12 +455,14 @@ static void mark_tokens(App *app, gsize back, gboolean fresh) {
 static void tuned_pane_reload(App *app) {
   app->ctr_reload++;
   gtk_text_buffer_set_text(app->tuned, "", -1);
-  app->pane_over = 0;
-  FreqLog *fl = NULL;
+  app->pane_over    = 0;
+  app->pane_over_id = 0;
+  SkimFreqSlot *fl = NULL;
   if (app->tuned_call[0]) {
-    fl = freqlog_find(app, app->tuned_slot_hz, FREQLOG_ROUTE_HZ);
+    fl = skim_freq_table_find(app->freq_logs, app->tuned_slot_hz,
+                              FREQLOG_ROUTE_HZ);
   } else if (app->vfo_hz > 0) {
-    fl = freqlog_find(app, app->vfo_hz, TUNED_WINDOW_HZ);
+    fl = skim_freq_table_find(app->freq_logs, app->vfo_hz, TUNED_WINDOW_HZ);
   }
   if (g_getenv("SKIM_PANE_DEBUG")) {
     g_printerr("pane: reload fixed '%s' slot %.2f vfo %.2f -> %s (%.2f, "
@@ -516,7 +475,8 @@ static void tuned_pane_reload(App *app) {
     mark_tokens(app, (gsize)gtk_text_buffer_get_char_count(app->tuned), FALSE);
     const gsize over = skim_pane_log_over_len(fl->log);
     const gsize fin  = skim_pane_log_final_len(fl->log);
-    app->pane_over = over;             /* over text is ASCII: bytes == chars */
+    app->pane_over    = over;          /* over text is ASCII: bytes == chars */
+    app->pane_over_id = fl->id;
     if (over > fin) {
       GtkTextIter s, e;
       gtk_text_buffer_get_end_iter(app->tuned, &e);
@@ -676,9 +636,7 @@ static gboolean pane_routed(const App *app, double freq_hz) {
  * must land BEFORE it, mirroring skim_pane_log_append. */
 static void apply_text(App *app, double freq_hz, const char *text,
                        GString *pane) {
-  FreqLog *fl = freqlog_get(app, freq_hz);
-  fl->freq_hz   = freq_hz;                   /* follow drift                 */
-  fl->last_seen = g_get_monotonic_time();
+  SkimFreqSlot *fl = freqlog_get(app, freq_hz);
   skim_pane_log_append(fl->log, text);
   if (skim_pane_log_len(fl->log) > FREQLOG_CAP_CHARS) {
     skim_pane_log_trim_head(
@@ -706,7 +664,7 @@ static void apply_text(App *app, double freq_hz, const char *text,
 
 /* SKIM_PANE_DEBUG: the widget's tail beside the slot's own text — the two
  * mirrors must agree (the widget is the one the operator reads). */
-static void pane_debug_tails(App *app, const FreqLog *fl, const char *what) {
+static void pane_debug_tails(App *app, const SkimFreqSlot *fl, const char *what) {
   if (!g_getenv("SKIM_PANE_DEBUG")) return;
   GtkTextIter s, e;
   gtk_text_buffer_get_end_iter(app->tuned, &e);
@@ -727,9 +685,7 @@ static void pane_debug_tails(App *app, const FreqLog *fl, const char *what) {
  * tail dim. Full-state ops make every step self-healing. */
 static void apply_over(App *app, double freq_hz, SkimPaneOpKind kind,
                        guint erase, const char *text, guint final_len) {
-  FreqLog *fl = freqlog_get(app, freq_hz);
-  fl->freq_hz   = freq_hz;
-  fl->last_seen = g_get_monotonic_time();
+  SkimFreqSlot *fl = freqlog_get(app, freq_hz);
   const gsize before = skim_pane_log_over_len(fl->log);
   const SkimPaneOp op = { kind, erase, final_len, (char *)text, NULL };
   skim_pane_log_apply(fl->log, &op);
@@ -744,14 +700,15 @@ static void apply_over(App *app, double freq_hz, SkimPaneOpKind kind,
   if (!routed)
     return;
   /* Widget mirror: take back the previous region (or, on OPEN, the shown
-   * draft), then insert the new view. Over text is ASCII — bytes == chars. */
-  gsize del = kind == SKIM_PANE_OP_OPEN ? MIN((gsize)erase,
-                                              (gsize)gtk_text_buffer_get_char_count(app->tuned))
-                                        : MIN(app->pane_over, before);
-  if (kind == SKIM_PANE_OP_OPEN && app->pane_over > 0) {
-    del = MIN(del + app->pane_over, /* stale region never sealed — eat both */
-              (gsize)gtk_text_buffer_get_char_count(app->tuned));
-  }
+   * draft), then insert the new view. Over text is ASCII — bytes == chars.
+   * The region the widget holds may be one whose slot has left the table
+   * since; this op then replaces it whole (skim_pane_mirror_take, gh#41). */
+  const gboolean orphan =
+      app->pane_over > 0 && app->pane_over_id != fl->id &&
+      !skim_freq_table_has(app->freq_logs, app->pane_over_id);
+  const gsize del = skim_pane_mirror_take(
+      &op, (gsize)gtk_text_buffer_get_char_count(app->tuned), app->pane_over,
+      before, orphan);
   GtkTextIter s, e;
   gtk_text_buffer_get_end_iter(app->tuned, &e);
   if (del > 0) {
@@ -771,7 +728,8 @@ static void apply_over(App *app, double freq_hz, SkimPaneOpKind kind,
   }
   buffer_trim_scroll(app->tuned_view, app->tuned);
   mark_tokens(app, tlen, TRUE);          /* the re-inserted region lost its marks */
-  app->pane_over = kind == SKIM_PANE_OP_CLOSE ? 0 : tlen;
+  app->pane_over    = kind == SKIM_PANE_OP_CLOSE ? 0 : tlen;
+  app->pane_over_id = fl->id;
   pane_debug_tails(app, fl, "after-over");
 }
 
@@ -2717,7 +2675,7 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
    * by call (apply_station / apply_gone) — the waterfall's callsign column
    * and the tuned-pane resolver read it. (Until 2026-09-05 a frequency-sorted
    * GtkColumnView showed it as a text band map; the column took over.) */
-  app->freq_logs = g_ptr_array_new_with_free_func(freqlog_free);
+  app->freq_logs = skim_freq_table_new(FREQLOG_MAX);
   app->stations = g_list_store_new(SKIM_TYPE_ROW);
   app->row_by_call = g_hash_table_new_full(g_str_hash, g_str_equal,
                                            g_free, g_object_unref);
