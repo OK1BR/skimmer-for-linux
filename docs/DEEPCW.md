@@ -600,14 +600,25 @@ of 2026-11-01, 5 h 27 min:
 
 The first 40 minutes of the 2026-11-21 contest recording on 20 m (four
 10-minute pieces, the table summed over them; the classical decoder's tap
-cut the same way for scale):
+cut the same way for scale). Measured again on 2026-11-29 with the
+recording's centre corrected: for its first 26 minutes the sidecars
+carried the dial, 18 kHz below the DDC centre (sdr-for-linux#51), so the
+feed's band gate dropped the stations that landed below 14000 kHz and the
+referee, which looks within 1 kHz, missed the look-alikes. The figures
+first given in #42 came from that — feed units 120 / 124 / 116 / 70, table
+look-alikes 30 / 36 / 32 / 20:
 
 | | feed units | confirmed | look-alike | unconfirmed | table: calls | confirmed | look-alike |
 |---|---|---|---|---|---|---|---|
-| first model | 120 | 115 | 2 | 3 | 685 | 542 | 30 |
-| v2 standard | 124 | 117 | 1 | 6 | 737 | 564 | 36 |
-| v2 narrow | 116 | 112 | 0 | 4 | 727 | 567 | 32 |
-| classical cw-v2 | 70 | 67 | 0 | 3 | 574 | 459 | 20 |
+| first model | 164 | 155 | 2 | 7 | 684 | 541 | 60 |
+| v2 standard | 164 | 152 | 8 | 4 | 741 | 566 | 89 |
+| v2 narrow | 154 | 146 | 4 | 4 | 729 | 567 | 87 |
+| classical cw-v2 | 102 | 95 | 6 | 1 | 574 | 459 | 65 |
+
+Any two models differ in a fifth of their feed units here and the
+confirmed counts sit within nine, the narrow model last; v2 standard puts
+eight look-alike units on the feed against the first model's two — the one
+figure that leans, in one 40-minute piece.
 
 Read with the bench's noise floor in mind (about five units over an
 evening for cw-v2; DeepCW's own floor was not measured): **on recorded air
